@@ -1,0 +1,15 @@
+[workspace]
+members = ["easy-regs-macros"]
+exclude = ["vendor/hlog", "vendor/hlog/rust-client"]
+resolver = "2"
+
+[package]
+name = "register-framework"
+version = "0.8.16"
+edition = "2021"
+
+[dependencies]
+bilge = "=0.2.0"
+easy-regs-macros = { path = "easy-regs-macros" }
+hlog = { path = "vendor/hlog/rust-client" }
+snafu = "0.8"
