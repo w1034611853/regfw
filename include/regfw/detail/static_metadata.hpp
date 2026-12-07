@@ -93,25 +93,20 @@ template <class Path, auto Member>
 using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 } // namespace reg::detail
 
-// The ordinal is a variable template so it is instantiated only when the
-// automatic-schema path is selected. An explicit REG_SCHEMA therefore avoids
-// all per-member declaration_count work. The lambda's lookup set is captured at
-// this declaration point, so each ordinal still counts only preceding members.
+// Automatic declaration ordinals are evaluated once at each declaration.
+// Keep this eager form for the automatic-schema fallback: making each ordinal
+// lazy creates a recursive chain of dependent probe instantiations for large
+// bundles. Explicit schemas still avoid the separate SymbolObject enumeration.
 #define REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                      \
-    struct _regfw_##NAME##_tag {};                                                                 \
-    template <class RegfwOrdinalOwner = void>                                                      \
-    static constexpr std::size_t _regfw_##NAME##_ordinal =                                         \
+    static constexpr auto _regfw_##NAME##_ordinal =                                                \
         ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) {            \
             return {};                                                                             \
         });                                                                                        \
-    template <class RegfwOrdinalOwner = void>                                                      \
-    static auto _regfw_auto_probe(                                                                 \
-        ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal<RegfwOrdinalOwner> + 1>,           \
-        std::type_identity<_regfw_##NAME##_tag>* = nullptr) -> std::true_type;                     \
-    template <class RegfwOwner, class RegfwOrdinalOwner = void>                                    \
+    static auto _regfw_auto_probe(::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal + 1>)   \
+        -> std::true_type;                                                                         \
+    template <class RegfwOwner>                                                                    \
     static constexpr auto _regfw_auto_member(                                                      \
-        ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal<RegfwOrdinalOwner>>,               \
-        std::type_identity<_regfw_##NAME##_tag>* = nullptr) {                                      \
+        ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal>) {                                \
         return _regfw_static_member<RegfwOwner>(                                                   \
             std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>{});             \
     }
