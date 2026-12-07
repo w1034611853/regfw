@@ -1,0 +1,65 @@
+name: Template instantiation benchmark
+
+on:
+  pull_request:
+    branches: [sync]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare-template-cost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Prepare sync baseline worktree
+        run: |
+          git fetch origin sync
+          git worktree add /tmp/regfw-sync-baseline origin/sync
+      - name: Generate 527-register BMU-shaped source
+        run: |
+          python3 benchmarks/template_instantiation/generate.py \
+            --out /tmp/bmu-template-bench.cpp
+      - name: Compare compile time, RSS and runtime
+        run: |
+          python3 benchmarks/template_instantiation/measure.py \
+            --base /tmp/regfw-sync-baseline \
+            --candidate "$GITHUB_WORKSPACE" \
+            --source /tmp/bmu-template-bench.cpp \
+            --out /tmp/template-instantiation-results \
+            --iterations 1000000 --runtime-repeats 5 \
+            | tee /tmp/template-instantiation-results.stdout
+      - name: Publish benchmark summary
+        if: always()
+        run: |
+          if [ -f /tmp/template-instantiation-results/results.json ]; then
+            python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          d=json.loads(Path('/tmp/template-instantiation-results/results.json').read_text())
+          print('## Template instantiation benchmark')
+          print('| Mode | Baseline | Candidate | Change |')
+          print('|---|---:|---:|---:|')
+          for mode in ('-O0','-O2'):
+            b=d['compile']['base'][mode]; c=d['compile']['candidate'][mode]
+            for key,label,unit in [('wall_seconds','Compile wall','s'),('peak_rss_kib','Peak RSS','KiB')]:
+              change=(c[key]/b[key]-1)*100 if b[key] else 0
+              print(f'| {mode} {label} | {b[key]:.3f} | {c[key]:.3f} | {change:+.1f}% |')
+          for key,label in [('construct_ns','Construct'),('finish_ns','Finish'),('ns_per_mmio_transaction','MMIO ns/transaction')]:
+            b=d['runtime']['base']['median'][key]; c=d['runtime']['candidate']['median'][key]
+            change=(c/b-1)*100 if b else 0
+            print(f'| Runtime {label} | {b:.1f} | {c:.1f} | {change:+.1f}% |')
+          print()
+          print('Checksums:', d['runtime']['base']['checksum'], d['runtime']['candidate']['checksum'])
+          PY
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: template-instantiation-results
+          path: /tmp/template-instantiation-results
+          if-no-files-found: warn
