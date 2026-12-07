@@ -947,19 +947,66 @@ struct SymbolSpaceBuilder<true> {
         return static_address_space(name, at);
     }
 };
-template <class B,
-          class Path,
-          class Sequence = std::make_index_sequence<automatic_member_count<B>()>>
+// A symbolic layout object only needs named child bundles. Register leaves
+// cannot be valid static-layout targets (StaticTarget requires a Bundle), so
+// generating a SymbolRegister mixin for every REG declaration is wasted
+// template work. Build the base list from the schema and retain bundle members.
+template <class... Mixins>
+struct SymbolMixinList {};
+template <class... Lists>
+struct SymbolMixinListConcat;
+template <>
+struct SymbolMixinListConcat<> {
+    using type = SymbolMixinList<>;
+};
+template <class... Mixins>
+struct SymbolMixinListConcat<SymbolMixinList<Mixins...>> {
+    using type = SymbolMixinList<Mixins...>;
+};
+template <class... A, class... B, class... Rest>
+struct SymbolMixinListConcat<SymbolMixinList<A...>, SymbolMixinList<B...>, Rest...>
+    : SymbolMixinListConcat<SymbolMixinList<A..., B...>, Rest...> {};
+template <class B, class Path, class D, bool IsBundle>
+struct SymbolMixinForMemberImpl {
+    using type = SymbolMixinList<>;
+};
+template <class B, class Path, class D>
+struct SymbolMixinForMemberImpl<B, Path, D, true> {
+    using MemberTag = std::integral_constant<decltype(D::member), D::member>;
+    using Mixin =
+        typename decltype(B::template _regfw_symbol_mixin<B, Path>(MemberTag{}))::type;
+    using type = SymbolMixinList<Mixin>;
+};
+template <class B, class Path, class D, class = void>
+struct SymbolMixinForMember {
+    using type = SymbolMixinList<>;
+};
+template <class B, class Path, class D>
+struct SymbolMixinForMember<B, Path, D, std::void_t<decltype(D::member)>> {
+    using V = typename StaticMemberPointer<decltype(D::member)>::Value;
+    using Child = typename StaticRepeatType<V>::Value;
+    using type = typename SymbolMixinForMemberImpl<
+        B, Path, D, std::derived_from<Child, Bundle>>::type;
+};
+template <class B, class Path, class Tuple, std::size_t... I>
+auto symbol_mixin_list_for(std::index_sequence<I...>)
+    -> typename SymbolMixinListConcat<
+        typename SymbolMixinForMember<B, Path, std::tuple_element_t<I, Tuple>>::type...>::type;
+template <class B, class Path>
+using SymbolMixinListFor = decltype(symbol_mixin_list_for<
+    B, Path, decltype(declared_schema<B>())>(
+    std::make_index_sequence<std::tuple_size_v<decltype(declared_schema<B>())>>{}));
+
+template <class B, class Path, class Mixins = SymbolMixinListFor<B, Path>>
 struct SymbolObject;
-template <class B, class Path, std::size_t... I>
-    struct SymbolObject<B, Path, std::index_sequence<I...>> : SymbolViewBuilder < !requires {
-    &B::view;
-} >, SymbolSpaceBuilder<!requires { &B::address_space; }>,
-    decltype(B::template _regfw_symbol_mixin<B, Path>(DeclarationIndex<I>{}))::type... {
+template <class B, class Path, class... Mixins>
+struct SymbolObject<B, Path, SymbolMixinList<Mixins...>>
+    : SymbolViewBuilder<!requires { &B::view; }>,
+      SymbolSpaceBuilder<!requires { &B::address_space; }>,
+      Mixins... {
     SymbolSelectors _regfw_selectors;
     constexpr explicit SymbolObject(SymbolSelectors s = {})
-        : decltype(B::template _regfw_symbol_mixin<B, Path>(DeclarationIndex<I>{}))::type(s)...,
-          _regfw_selectors(s) {
+        : Mixins(s)..., _regfw_selectors(s) {
     }
     constexpr auto _regfw_target() const
         requires requires { Path::target(_regfw_selectors); }
