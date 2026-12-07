@@ -14,15 +14,24 @@ struct StaticBundleMember {
     static constexpr const auto& spec = Spec;
     std::string_view name;
 };
-template <class...>
-struct StaticUnique : std::true_type {};
-template <class T, class... Rest>
-struct StaticUnique<T, Rest...>
-    : std::bool_constant<(!std::same_as<T, Rest> && ...) && StaticUnique<Rest...>::value> {};
+// Give each member pointer a distinct addressable identity. This keeps duplicate
+// schema validation in one consteval loop instead of building an O(N^2) tree
+// of pairwise type comparisons for large register bundles.
+template <auto Member>
+inline constexpr unsigned char StaticMemberIdentity{};
+template <auto... Members>
+consteval bool static_unique_members() {
+    constexpr std::array<const void*, sizeof...(Members)> identities{
+        static_cast<const void*>(&StaticMemberIdentity<Members>)...};
+    for (std::size_t i = 0; i < identities.size(); ++i)
+        for (std::size_t j = i + 1; j < identities.size(); ++j)
+            if (identities[i] == identities[j])
+                return false;
+    return true;
+}
 template <class B, auto... Members>
 constexpr auto static_schema() {
-    static_assert(StaticUnique<std::integral_constant<decltype(Members), Members>...>::value,
-                  "duplicate REG_SCHEMA member");
+    static_assert(static_unique_members<Members...>(), "duplicate REG_SCHEMA member");
     return std::tuple{B::template _regfw_static_member<B>(
         std::integral_constant<decltype(Members), Members>{})...};
 }
@@ -84,19 +93,31 @@ template <class Path, auto Member>
 using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 } // namespace reg::detail
 
-#define REGFW_DETAIL_AUTO_MEMBER(NAME)                                                             \
-    static constexpr auto _regfw_##NAME##_ordinal =                                                \
+// The ordinal is a variable template so it is instantiated only when the
+// automatic-schema path is selected. An explicit REG_SCHEMA therefore avoids
+// all per-member declaration_count work. The lambda's lookup set is captured at
+// this declaration point, so each ordinal still counts only preceding members.
+#define REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                      \
+    struct _regfw_##NAME##_tag {};                                                                 \
+    template <class RegfwOwner = RegBundleType>                                                    \
+    static constexpr std::size_t _regfw_##NAME##_ordinal =                                         \
         ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) {            \
             return {};                                                                             \
         });                                                                                        \
-    static auto _regfw_auto_probe(::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal + 1>)    \
-        -> std::true_type;                                                                         \
+    template <class RegfwOwner = RegBundleType>                                                    \
+    static auto _regfw_auto_probe(                                                                \
+        ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal<RegfwOwner> + 1>,                  \
+        std::type_identity<_regfw_##NAME##_tag>* = nullptr) -> std::true_type;                     \
     template <class RegfwOwner>                                                                    \
     static constexpr auto _regfw_auto_member(                                                      \
-        ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal>) {                                \
+        ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal<RegfwOwner>>,                     \
+        std::type_identity<_regfw_##NAME##_tag>* = nullptr) {                                     \
         return _regfw_static_member<RegfwOwner>(                                                   \
             std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>{});             \
-    }                                                                                              \
+    }
+#define REGFW_DETAIL_AUTO_MEMBER_NO_SYMBOL(NAME) REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)
+#define REGFW_DETAIL_AUTO_MEMBER(NAME)                                                             \
+    REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                          \
     template <class RegfwOwner, class RegfwPath>                                                   \
     struct _regfw_##NAME##_symbol {                                                                \
         ::reg::detail::SymbolMemberValueT<RegfwPath, &RegfwOwner::NAME> NAME;                      \
@@ -104,5 +125,6 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
         }                                                                                          \
     };                                                                                             \
     template <class RegfwOwner, class RegfwPath>                                                   \
-    static auto _regfw_symbol_mixin(::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal>)      \
+    static auto _regfw_symbol_mixin(                                                              \
+        std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>)                    \
         -> std::type_identity<_regfw_##NAME##_symbol<RegfwOwner, RegfwPath>>
