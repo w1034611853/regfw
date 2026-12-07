@@ -32,9 +32,16 @@ jobs:
             --out /tmp/bmu-template-explicit.cpp --schema-mode explicit
       - name: Capture required clang-format changes
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-format-17
-          clang-format-17 -i include/regfw/detail/static_metadata.hpp include/regfw/static_layout.hpp
+          if command -v clang-format-17 >/dev/null 2>&1; then
+            fmt=clang-format-17
+          elif command -v clang-format >/dev/null 2>&1; then
+            fmt=clang-format
+          else
+            sudo apt-get update
+            sudo apt-get install -y clang-format-17
+            fmt=clang-format-17
+          fi
+          "$fmt" -i include/regfw/detail/static_metadata.hpp include/regfw/static_layout.hpp
           git diff -- include/regfw/detail/static_metadata.hpp include/regfw/static_layout.hpp \
             > /tmp/regfw-clang-format.patch
           cat /tmp/regfw-clang-format.patch
