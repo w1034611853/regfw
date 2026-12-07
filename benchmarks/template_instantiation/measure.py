@@ -132,7 +132,7 @@ def main():
 
     # Persist compile measurements before the runtime phase so a runtime
     # fixture failure does not discard the compiler benchmark.
-    (out / "results.json").write_text(json.dumps(result, indent=2) + "\\n")
+    (out / "results.json").write_text(json.dumps(result, indent=2) + "\n")
 
     if not a.compile_only:
         for label, root in (("base", base), ("candidate", candidate)):
