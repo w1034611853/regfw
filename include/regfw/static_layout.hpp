@@ -973,8 +973,7 @@ struct SymbolMixinForMemberImpl {
 template <class B, class Path, class D>
 struct SymbolMixinForMemberImpl<B, Path, D, true> {
     using MemberTag = std::integral_constant<std::remove_cv_t<decltype(D::member)>, D::member>;
-    using Mixin =
-        typename decltype(B::template _regfw_symbol_mixin<B, Path>(MemberTag{}))::type;
+    using Mixin = typename decltype(B::template _regfw_symbol_mixin<B, Path>(MemberTag{}))::type;
     using type = SymbolMixinList<Mixin>;
 };
 template <class B, class Path, class D, class = void>
@@ -985,28 +984,24 @@ template <class B, class Path, class D>
 struct SymbolMixinForMember<B, Path, D, std::void_t<decltype(D::member)>> {
     using V = typename StaticMemberPointer<decltype(D::member)>::Value;
     using Child = typename StaticRepeatType<V>::Value;
-    using type = typename SymbolMixinForMemberImpl<
-        B, Path, D, std::derived_from<Child, Bundle>>::type;
+    using type =
+        typename SymbolMixinForMemberImpl<B, Path, D, std::derived_from<Child, Bundle>>::type;
 };
 template <class B, class Path, class Tuple, std::size_t... I>
-auto symbol_mixin_list_for(std::index_sequence<I...>)
-    -> typename SymbolMixinListConcat<
-        typename SymbolMixinForMember<B, Path, std::tuple_element_t<I, Tuple>>::type...>::type;
+auto symbol_mixin_list_for(std::index_sequence<I...>) -> typename SymbolMixinListConcat<
+    typename SymbolMixinForMember<B, Path, std::tuple_element_t<I, Tuple>>::type...>::type;
 template <class B, class Path>
-using SymbolMixinListFor = decltype(symbol_mixin_list_for<
-    B, Path, decltype(declared_schema<B>())>(
+using SymbolMixinListFor = decltype(symbol_mixin_list_for<B, Path, decltype(declared_schema<B>())>(
     std::make_index_sequence<std::tuple_size_v<decltype(declared_schema<B>())>>{}));
 
 template <class B, class Path, class Mixins = SymbolMixinListFor<B, Path>>
 struct SymbolObject;
 template <class B, class Path, class... Mixins>
-struct SymbolObject<B, Path, SymbolMixinList<Mixins...>>
-    : SymbolViewBuilder<!requires { &B::view; }>,
-      SymbolSpaceBuilder<!requires { &B::address_space; }>,
-      Mixins... {
+    struct SymbolObject<B, Path, SymbolMixinList<Mixins...>> : SymbolViewBuilder < !requires {
+    &B::view;
+} >, SymbolSpaceBuilder<!requires { &B::address_space; }>, Mixins... {
     SymbolSelectors _regfw_selectors;
-    constexpr explicit SymbolObject(SymbolSelectors s = {})
-        : Mixins(s)..., _regfw_selectors(s) {
+    constexpr explicit SymbolObject(SymbolSelectors s = {}) : Mixins(s)..., _regfw_selectors(s) {
     }
     constexpr auto _regfw_target() const
         requires requires { Path::target(_regfw_selectors); }
