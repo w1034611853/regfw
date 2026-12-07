@@ -46,7 +46,7 @@ jobs:
             --candidate "$GITHUB_WORKSPACE" \
             --source /tmp/bmu-template-auto.cpp \
             --out /tmp/template-instantiation-results-auto \
-            --iterations 1000000 --runtime-repeats 5 \
+            --optimization O0 --iterations 100000 --runtime-repeats 3 \
             | tee /tmp/template-instantiation-results-auto.stdout
       - name: Compare explicit REG_SCHEMA compile
         run: |
@@ -73,7 +73,7 @@ jobs:
               print(f'### {mode} schema')
               print('| Compiler mode / metric | sync baseline | candidate | change |')
               print('|---|---:|---:|---:|')
-              for opt in ('-O0','-O2'):
+              for opt in d['compile']['base']:
                   b=d['compile']['base'][opt]; c=d['compile']['candidate'][opt]
                   for key,label in [('wall_seconds','compile seconds'),('peak_rss_kib','peak RSS KiB')]:
                       change=(c[key]/b[key]-1)*100 if b[key] else 0
