@@ -26,6 +26,7 @@ jobs:
             --out /tmp/bmu-template-bench.cpp
       - name: Compare compile time, RSS and runtime
         run: |
+          set -o pipefail
           python3 benchmarks/template_instantiation/measure.py \
             --base /tmp/regfw-sync-baseline \
             --candidate "$GITHUB_WORKSPACE" \
