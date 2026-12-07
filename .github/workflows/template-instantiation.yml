@@ -5,6 +5,10 @@ on:
     branches: [sync]
   workflow_dispatch:
 
+concurrency:
+  group: template-instantiation-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
