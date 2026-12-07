@@ -3,10 +3,13 @@
 import argparse
 from pathlib import Path
 
-def entity(name: str, prefix: str, count: int) -> str:
+def entity(name: str, prefix: str, count: int, schema_mode: str) -> str:
     rows = [f"struct {name} : reg::RegEntityBundle {{", f"    REG_BUNDLE({name});"]
     for i in range(count):
         rows.append(f"    REG({prefix}{i:03d}, std::uint32_t, reg::at(0x{i * 4:x}));")
+    if schema_mode == "explicit":
+        members = ", ".join(f"&{name}::{prefix}{i:03d}" for i in range(count))
+        rows.append(f"    REG_SCHEMA({members});")
     rows.append("};")
     return "\n".join(rows)
 
@@ -16,6 +19,7 @@ def main() -> None:
     parser.add_argument("--pf", type=int, default=366)
     parser.add_argument("--vf", type=int, default=161)
     parser.add_argument("--vf-count", type=int, default=8)
+    parser.add_argument("--schema-mode", choices=("auto", "explicit"), default="auto")
     args = parser.parse_args()
     if min(args.pf, args.vf, args.vf_count) < 1:
         parser.error("register and VF counts must be positive")
@@ -29,15 +33,16 @@ def main() -> None:
         "#include <stdexcept>",
         "#include <string>",
         "",
-        entity("BmuPfRegs", "PF", args.pf),
+        entity("BmuPfRegs", "PF", args.pf, args.schema_mode),
         "",
-        entity("BmuVfRegs", "VF", args.vf),
+        entity("BmuVfRegs", "VF", args.vf, args.schema_mode),
         "",
         "struct BmuRoot : reg::Bundle {",
         "    REG_BUNDLE(BmuRoot);",
         "    REG_ENTITY(pf, BmuPfRegs, reg::entity().size_bytes(0x10000));",
         f"    REG_REPEAT_ENTITY(vf, BmuVfRegs, {args.vf_count},",
         "                      reg::entity().size_bytes(0x10000).stride(0x10000));",
+        *(["    REG_SCHEMA(&BmuRoot::pf, &BmuRoot::vf);"] if args.schema_mode == "explicit" else []),
         "    REG_LAYOUT([](auto layout) {",
         "        namespace c = ::reg::compiled;",
         "        auto vf = [&](auto i) {",
