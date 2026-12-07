@@ -96,7 +96,8 @@ def main():
     p.add_argument("--source", required=True, type=pathlib.Path)
     p.add_argument("--out", required=True, type=pathlib.Path)
     p.add_argument("--iterations", type=int, default=1000000)
-    p.add_argument("--runtime-repeats", type=int, default=5)
+    p.add_argument("--runtime-repeats", type=int, default=3)
+    p.add_argument("--optimization", choices=("O0", "O2"), default="O0")
     p.add_argument("--compile-only", action="store_true")
     a = p.parse_args()
 
@@ -119,7 +120,7 @@ def main():
 
     for label, root in (("base", base), ("candidate", candidate)):
         result["compile"][label] = {}
-        for optimization in ("-O0", "-O2"):
+        for optimization in ("-" + a.optimization,):
             obj = out / f"{label}-{optimization[1:]}.o"
             r = measured(compile_flags(root, source, obj, optimization), root)
             (out / f"{label}-{optimization[1:]}.compile.log").write_text(
