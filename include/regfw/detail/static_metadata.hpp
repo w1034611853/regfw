@@ -104,7 +104,7 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
         ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) {            \
             return {};                                                                             \
         });                                                                                        \
-    template <class RegfwOrdinalOwner = void>                                                     \
+    template <class RegfwOrdinalOwner = void>                                                      \
     static auto _regfw_auto_probe(                                                                 \
         ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal<RegfwOrdinalOwner> + 1>,           \
         std::type_identity<_regfw_##NAME##_tag>* = nullptr) -> std::true_type;                     \
