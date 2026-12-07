@@ -38,6 +38,11 @@ jobs:
           git diff -- include/regfw/detail/static_metadata.hpp include/regfw/static_layout.hpp \
             > /tmp/regfw-clang-format.patch
           cat /tmp/regfw-clang-format.patch
+      - name: Upload clang-format patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: regfw-clang-format-patch
+          path: /tmp/regfw-clang-format.patch
       - name: Compare automatic schema compile/runtime
         run: |
           set -o pipefail
