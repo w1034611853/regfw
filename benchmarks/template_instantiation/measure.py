@@ -106,7 +106,7 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     result = {
         "environment": {
-            "platform": os.uname()._asdict(),
+            "platform": {key: getattr(os.uname(), key) for key in ("sysname", "nodename", "release", "version", "machine")},
             "cpu_affinity": sorted(os.sched_getaffinity(0)),
             "compiler": run(["g++", "--version"], candidate).stdout.splitlines()[0],
             "base": str(base),
