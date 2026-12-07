@@ -26,7 +26,7 @@ def main() -> None:
         "#include <cstdint>",
         "#include <cstdlib>",
         "#include <iostream>",
-        "#include <stdexcept>",
+        "#include <stdexcept>",\n        "#include <string>",
         "",
         entity("BmuPfRegs", "PF", args.pf),
         "",
