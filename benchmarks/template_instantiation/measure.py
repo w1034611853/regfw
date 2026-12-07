@@ -97,6 +97,7 @@ def main():
     p.add_argument("--out", required=True, type=pathlib.Path)
     p.add_argument("--iterations", type=int, default=1000000)
     p.add_argument("--runtime-repeats", type=int, default=5)
+    p.add_argument("--compile-only", action="store_true")
     a = p.parse_args()
 
     base = a.base.resolve()
@@ -129,31 +130,32 @@ def main():
                 "object_bytes": obj.stat().st_size,
             }
 
-    for label, root in (("base", base), ("candidate", candidate)):
-        version_out = out / label
-        version_out.mkdir()
-        exe = build_runtime(root, source, version_out)
-        cpu = min(os.sched_getaffinity(0))
-        samples = []
-        for _ in range(a.runtime_repeats):
-            p_run = subprocess.run(
-                ["taskset", "-c", str(cpu), str(exe), str(a.iterations)],
-                cwd=version_out, text=True, capture_output=True)
-            if p_run.returncode:
-                raise RuntimeError(p_run.stdout + p_run.stderr)
-            samples.append(parse_bench(p_run.stdout))
-        checksums = {s["checksum"] for s in samples}
-        if len(checksums) != 1:
-            raise RuntimeError(f"non-deterministic checksum for {label}: {checksums}")
-        result["runtime"][label] = {
-            "samples": samples,
-            "median": {
-                key: statistics.median(s[key] for s in samples)
-                for key in ("construct_ns", "finish_ns", "mmio_total_ns",
-                            "ns_per_mmio_transaction")
-            },
-            "checksum": samples[0]["checksum"],
-        }
+    if not a.compile_only:
+        for label, root in (("base", base), ("candidate", candidate)):
+            version_out = out / label
+            version_out.mkdir()
+            exe = build_runtime(root, source, version_out)
+            cpu = min(os.sched_getaffinity(0))
+            samples = []
+            for _ in range(a.runtime_repeats):
+                p_run = subprocess.run(
+                    ["taskset", "-c", str(cpu), str(exe), str(a.iterations)],
+                    cwd=version_out, text=True, capture_output=True)
+                if p_run.returncode:
+                    raise RuntimeError(p_run.stdout + p_run.stderr)
+                samples.append(parse_bench(p_run.stdout))
+            checksums = {s["checksum"] for s in samples}
+            if len(checksums) != 1:
+                raise RuntimeError(f"non-deterministic checksum for {label}: {checksums}")
+            result["runtime"][label] = {
+                "samples": samples,
+                "median": {
+                    key: statistics.median(s[key] for s in samples)
+                    for key in ("construct_ns", "finish_ns", "mmio_total_ns",
+                                "ns_per_mmio_transaction")
+                },
+                "checksum": samples[0]["checksum"],
+            }
 
     (out / "results.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
