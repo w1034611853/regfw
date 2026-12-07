@@ -99,19 +99,19 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 // this declaration point, so each ordinal still counts only preceding members.
 #define REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                      \
     struct _regfw_##NAME##_tag {};                                                                 \
-    template <class RegfwOrdinalOwner = void>                                                     \
+    template <class RegfwOrdinalOwner = void>                                                      \
     static constexpr std::size_t _regfw_##NAME##_ordinal =                                         \
         ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) {            \
             return {};                                                                             \
         });                                                                                        \
     template <class RegfwOrdinalOwner = void>                                                     \
-    static auto _regfw_auto_probe(                                                                \
+    static auto _regfw_auto_probe(                                                                 \
         ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal<RegfwOrdinalOwner> + 1>,           \
         std::type_identity<_regfw_##NAME##_tag>* = nullptr) -> std::true_type;                     \
     template <class RegfwOwner, class RegfwOrdinalOwner = void>                                    \
     static constexpr auto _regfw_auto_member(                                                      \
-        ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal<RegfwOrdinalOwner>>,              \
-        std::type_identity<_regfw_##NAME##_tag>* = nullptr) {                                     \
+        ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal<RegfwOrdinalOwner>>,               \
+        std::type_identity<_regfw_##NAME##_tag>* = nullptr) {                                      \
         return _regfw_static_member<RegfwOwner>(                                                   \
             std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>{});             \
     }
@@ -125,6 +125,6 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
         }                                                                                          \
     };                                                                                             \
     template <class RegfwOwner, class RegfwPath>                                                   \
-    static auto _regfw_symbol_mixin(                                                              \
+    static auto _regfw_symbol_mixin(                                                               \
         std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>)                    \
         -> std::type_identity<_regfw_##NAME##_symbol<RegfwOwner, RegfwPath>>
