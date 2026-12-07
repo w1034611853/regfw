@@ -972,7 +972,7 @@ struct SymbolMixinForMemberImpl {
 };
 template <class B, class Path, class D>
 struct SymbolMixinForMemberImpl<B, Path, D, true> {
-    using MemberTag = std::integral_constant<decltype(D::member), D::member>;
+    using MemberTag = std::integral_constant<std::remove_cv_t<decltype(D::member)>, D::member>;
     using Mixin =
         typename decltype(B::template _regfw_symbol_mixin<B, Path>(MemberTag{}))::type;
     using type = SymbolMixinList<Mixin>;
