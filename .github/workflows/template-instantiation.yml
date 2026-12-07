@@ -30,6 +30,14 @@ jobs:
             --out /tmp/bmu-template-auto.cpp --schema-mode auto
           python3 benchmarks/template_instantiation/generate.py \
             --out /tmp/bmu-template-explicit.cpp --schema-mode explicit
+      - name: Capture required clang-format changes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format-17
+          clang-format-17 -i include/regfw/detail/static_metadata.hpp include/regfw/static_layout.hpp
+          git diff -- include/regfw/detail/static_metadata.hpp include/regfw/static_layout.hpp \
+            > /tmp/regfw-clang-format.patch
+          cat /tmp/regfw-clang-format.patch
       - name: Compare automatic schema compile/runtime
         run: |
           set -o pipefail
