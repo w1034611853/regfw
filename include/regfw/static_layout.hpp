@@ -949,16 +949,17 @@ struct SymbolSpaceBuilder<true> {
 };
 template <class B,
           class Path,
-          class Sequence = std::make_index_sequence<automatic_member_count<B>()>>
+          class Sequence = std::make_index_sequence<automatic_symbol_member_count<B>()>>
 struct SymbolObject;
 template <class B, class Path, std::size_t... I>
     struct SymbolObject<B, Path, std::index_sequence<I...>> : SymbolViewBuilder < !requires {
     &B::view;
 } >, SymbolSpaceBuilder<!requires { &B::address_space; }>,
-    decltype(B::template _regfw_symbol_mixin<B, Path>(DeclarationIndex<I>{}))::type... {
+    decltype(B::template _regfw_symbol_mixin<B, Path>(SymbolDeclarationIndex<I>{}))::type... {
     SymbolSelectors _regfw_selectors;
     constexpr explicit SymbolObject(SymbolSelectors s = {})
-        : decltype(B::template _regfw_symbol_mixin<B, Path>(DeclarationIndex<I>{}))::type(s)...,
+        : decltype(B::template _regfw_symbol_mixin<B, Path>(SymbolDeclarationIndex<I>{}))::type(
+              s)...,
           _regfw_selectors(s) {
     }
     constexpr auto _regfw_target() const

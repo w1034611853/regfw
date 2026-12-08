@@ -822,7 +822,9 @@ class Bundle {
 
   public:
     using RegBundleBase = Bundle;
+    using RegBundleType = Bundle;
     static auto _regfw_auto_probe(detail::DeclarationIndex<0>) -> std::true_type;
+    static auto _regfw_symbol_auto_probe(detail::SymbolDeclarationIndex<0>) -> std::true_type;
     explicit Bundle(RegScope scope) : scope_(std::move(scope)) {
     }
     Bundle(Bundle&&) = default;
@@ -900,7 +902,7 @@ inline auto scope(RegisterMap& map,
         std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>) {                  \
         return ::reg::detail::StaticRegisterMember<&RegfwOwner::NAME, NAME##_spec, TYPE>{#NAME};   \
     }                                                                                              \
-    REGFW_DETAIL_AUTO_MEMBER(NAME)
+    REGFW_DETAIL_AUTO_MEMBER_NO_SYMBOL(NAME)
 #define REG_DYNAMIC(NAME, TYPE, ...)                                                               \
     static inline const auto NAME##_spec = (__VA_ARGS__);                                          \
     [[maybe_unused]] static inline const ::reg::PhysicalRegisterAddress NAME##_address{            \
@@ -914,7 +916,7 @@ inline auto scope(RegisterMap& map,
         std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>) {                  \
         return ::reg::detail::StaticDynamicMember{#NAME};                                          \
     }                                                                                              \
-    REGFW_DETAIL_AUTO_MEMBER(NAME)
+    REGFW_DETAIL_AUTO_MEMBER_NO_SYMBOL(NAME)
 #define REG_GROUP(NAME, TYPE, OFFSET, SIZE)                                                        \
     [[maybe_unused]] static inline constexpr ::reg::PhysicalAddressWindow NAME##_window{OFFSET,    \
                                                                                         SIZE};     \
@@ -988,6 +990,7 @@ inline auto scope(RegisterMap& map,
 // MMIO, callbacks, storage and direct references retain the target's options.
 #define REG_BUNDLE(TYPE)                                                                           \
     using RegBundleType = TYPE;                                                                    \
+    REGFW_DETAIL_SYMBOL_COUNTER_BASE                                                               \
     REGFW_DETAIL_INIT_CTOR explicit TYPE(::reg::RegScope scope)                                    \
         : RegBundleBase(std::move(scope)) {                                                        \
     }                                                                                              \
@@ -999,6 +1002,7 @@ inline auto scope(RegisterMap& map,
 // Expand both macros in the same namespace as TYPE (use an unqualified name).
 #define REG_BUNDLE_DECL(TYPE)                                                                      \
     using RegBundleType = TYPE;                                                                    \
+    REGFW_DETAIL_SYMBOL_COUNTER_BASE                                                               \
     REGFW_DETAIL_INIT_CTOR explicit TYPE(::reg::RegScope scope);                                   \
     REGFW_DETAIL_INIT_CTOR TYPE(TYPE&&) noexcept = default;                                        \
     REGFW_DETAIL_INIT_CTOR TYPE& operator=(TYPE&&) noexcept = default;                             \

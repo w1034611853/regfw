@@ -37,31 +37,48 @@ namespace reg::detail {
 // No global counter, line number, friend injection or runtime registration.
 template <std::size_t I>
 struct DeclarationIndex {};
-template <std::size_t I, class F>
+// Bundle-only declaration ordinals. Register leaves never enter this sequence.
+template <std::size_t I>
+struct SymbolDeclarationIndex {};
+template <std::size_t I, class F, template <std::size_t> class Index = DeclarationIndex>
 constexpr bool declaration_exists() {
-    return requires(F f) { f(DeclarationIndex<I>{}); };
+    return requires(F f) { f(Index<I>{}); };
 }
-template <std::size_t Lo, std::size_t Hi, class F>
+template <std::size_t Lo,
+          std::size_t Hi,
+          class F,
+          template <std::size_t> class Index = DeclarationIndex>
 consteval std::size_t declaration_search() {
     if constexpr (Hi - Lo == 1)
         return Lo;
-    else if constexpr (declaration_exists<(Lo + Hi) / 2, F>())
-        return declaration_search<(Lo + Hi) / 2, Hi, F>();
+    else if constexpr (declaration_exists<(Lo + Hi) / 2, F, Index>())
+        return declaration_search<(Lo + Hi) / 2, Hi, F, Index>();
     else
-        return declaration_search<Lo, (Lo + Hi) / 2, F>();
+        return declaration_search<Lo, (Lo + Hi) / 2, F, Index>();
 }
-template <class F, std::size_t Hi = 1>
+template <class F, std::size_t Hi = 1, template <std::size_t> class Index = DeclarationIndex>
 consteval std::size_t declaration_count(F) {
-    if constexpr (declaration_exists<Hi, F>())
-        return declaration_count<F, Hi * 2>(F{});
+    if constexpr (declaration_exists<Hi, F, Index>())
+        return declaration_count<F, Hi * 2, Index>(F{});
     else
-        return declaration_search<0, Hi, F>();
+        return declaration_search<0, Hi, F, Index>();
+}
+template <template <std::size_t> class Index, class F>
+consteval std::size_t declaration_count_for(F f) {
+    return declaration_count<F, 1, Index>(f);
 }
 template <class B>
 consteval std::size_t automatic_member_count() {
     return declaration_count([](auto i) -> decltype(B::_regfw_auto_probe(i)) {
         return {};
     });
+}
+template <class B>
+consteval std::size_t automatic_symbol_member_count() {
+    return declaration_count_for<SymbolDeclarationIndex>(
+        [](auto i) -> decltype(B::_regfw_symbol_auto_probe(i)) {
+            return {};
+        });
 }
 template <class B, std::size_t... I>
 constexpr auto automatic_schema(std::index_sequence<I...>) {
@@ -84,7 +101,33 @@ template <class Path, auto Member>
 using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 } // namespace reg::detail
 
-#define REGFW_DETAIL_AUTO_MEMBER(NAME)                                                             \
+#if defined(__COUNTER__)
+#define REGFW_DETAIL_SYMBOL_COUNTER_BASE                                                           \
+    static constexpr std::size_t _regfw_symbol_counter_base = __COUNTER__;
+#define REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                     \
+    static constexpr auto _regfw_##NAME##_symbol_ordinal =                                         \
+        []<class RegfwCounterOwner = RegBundleType>() consteval {                                  \
+        if constexpr (requires { RegfwCounterOwner::_regfw_symbol_counter_base; }) {               \
+            return __COUNTER__ - RegfwCounterOwner::_regfw_symbol_counter_base - 1;                \
+        } else {                                                                                   \
+            return ::reg::detail::declaration_count_for<::reg::detail::SymbolDeclarationIndex>(    \
+                [](auto i) -> decltype(_regfw_symbol_auto_probe(i)) {                              \
+                    return {};                                                                     \
+                });                                                                                \
+        }                                                                                          \
+    }                                                                                              \
+    ();
+#else
+#define REGFW_DETAIL_SYMBOL_COUNTER_BASE
+#define REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                     \
+    static constexpr auto _regfw_##NAME##_symbol_ordinal =                                         \
+        ::reg::detail::declaration_count_for<::reg::detail::SymbolDeclarationIndex>(               \
+            [](auto i) -> decltype(_regfw_symbol_auto_probe(i)) {                                  \
+                return {};                                                                         \
+            });
+#endif
+
+#define REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                      \
     static constexpr auto _regfw_##NAME##_ordinal =                                                \
         ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) {            \
             return {};                                                                             \
@@ -96,7 +139,16 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
         ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal>) {                                \
         return _regfw_static_member<RegfwOwner>(                                                   \
             std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>{});             \
-    }                                                                                              \
+    }
+
+#define REGFW_DETAIL_AUTO_MEMBER_NO_SYMBOL(NAME) REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)
+
+#define REGFW_DETAIL_AUTO_MEMBER(NAME)                                                             \
+    REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                          \
+    REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                         \
+    static auto _regfw_symbol_auto_probe(                                                          \
+        ::reg::detail::SymbolDeclarationIndex<_regfw_##NAME##_symbol_ordinal + 1>)                 \
+        -> std::true_type;                                                                         \
     template <class RegfwOwner, class RegfwPath>                                                   \
     struct _regfw_##NAME##_symbol {                                                                \
         ::reg::detail::SymbolMemberValueT<RegfwPath, &RegfwOwner::NAME> NAME;                      \
@@ -104,5 +156,6 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
         }                                                                                          \
     };                                                                                             \
     template <class RegfwOwner, class RegfwPath>                                                   \
-    static auto _regfw_symbol_mixin(::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal>)      \
+    static auto _regfw_symbol_mixin(                                                               \
+        ::reg::detail::SymbolDeclarationIndex<_regfw_##NAME##_symbol_ordinal>)                     \
         -> std::type_identity<_regfw_##NAME##_symbol<RegfwOwner, RegfwPath>>
