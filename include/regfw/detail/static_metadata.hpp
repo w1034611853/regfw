@@ -76,7 +76,9 @@ consteval std::size_t automatic_member_count() {
 template <class B>
 consteval std::size_t automatic_symbol_member_count() {
     return declaration_count_for<SymbolDeclarationIndex>(
-        [](auto i) -> decltype(B::_regfw_symbol_auto_probe(i)) { return {}; });
+        [](auto i) -> decltype(B::_regfw_symbol_auto_probe(i)) {
+            return {};
+        });
 }
 template <class B, std::size_t... I>
 constexpr auto automatic_schema(std::index_sequence<I...>) {
@@ -100,24 +102,27 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 } // namespace reg::detail
 
 #if defined(__COUNTER__)
-#define REGFW_DETAIL_SYMBOL_COUNTER_BASE                                                        \
+#define REGFW_DETAIL_SYMBOL_COUNTER_BASE                                                           \
     static constexpr std::size_t _regfw_symbol_counter_base = __COUNTER__;
-#define REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                       \
-    static constexpr auto _regfw_##NAME##_symbol_ordinal = []<class RegfwCounterOwner = RegBundleType>() consteval { \
+#define REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                     \
+    static constexpr auto _regfw_##NAME##_symbol_ordinal =                                         \
+        []<class RegfwCounterOwner = RegBundleType>() consteval {                                  \
         if constexpr (requires { RegfwCounterOwner::_regfw_symbol_counter_base; }) {               \
             return __COUNTER__ - RegfwCounterOwner::_regfw_symbol_counter_base - 1;                \
-        } else {                                                                                     \
-            return ::reg::detail::declaration_count_for<::reg::detail::SymbolDeclarationIndex>(     \
-                [](auto i) -> decltype(_regfw_symbol_auto_probe(i)) { return {}; });                                                                                       \
-        }                                                                                             \
-    }();
+        } else {                                                                                   \
+            return ::reg::detail::declaration_count_for<::reg::detail::SymbolDeclarationIndex>(    \
+                [](auto i) -> decltype(_regfw_symbol_auto_probe(i)) {                              \
+                    return {};                                                                     \
+                });                                                                                \
+        }                                                                                          \
+    }                                                                                              \
+    ();
 #else
 #define REGFW_DETAIL_SYMBOL_COUNTER_BASE
-#define REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                       \
-    static constexpr auto _regfw_##NAME##_symbol_ordinal =                                          \
-        ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_symbol_auto_probe(i)) {       \
-            return {};                                                                               \
-        });
+#define REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                     \
+    static constexpr auto _regfw_##NAME##_symbol_ordinal =                                         \
+        ::reg::detail::declaration_count_for<::reg::detail::SymbolDeclarationIndex>(              \
+            [](auto i) -> decltype(_regfw_symbol_auto_probe(i)) { return {}; });
 #endif
 
 #define REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                      \
@@ -138,7 +143,7 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 
 #define REGFW_DETAIL_AUTO_MEMBER(NAME)                                                             \
     REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                          \
-    REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                       \
+    REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                         \
     static auto _regfw_symbol_auto_probe(                                                          \
         ::reg::detail::SymbolDeclarationIndex<_regfw_##NAME##_symbol_ordinal + 1>)                 \
         -> std::true_type;                                                                         \
