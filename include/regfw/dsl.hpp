@@ -988,6 +988,7 @@ inline auto scope(RegisterMap& map,
 // MMIO, callbacks, storage and direct references retain the target's options.
 #define REG_BUNDLE(TYPE)                                                                           \
     using RegBundleType = TYPE;                                                                    \
+    REGFW_DETAIL_AUTO_COUNTER_BASE                                                                \
     REGFW_DETAIL_INIT_CTOR explicit TYPE(::reg::RegScope scope)                                    \
         : RegBundleBase(std::move(scope)) {                                                        \
     }                                                                                              \
@@ -999,6 +1000,7 @@ inline auto scope(RegisterMap& map,
 // Expand both macros in the same namespace as TYPE (use an unqualified name).
 #define REG_BUNDLE_DECL(TYPE)                                                                      \
     using RegBundleType = TYPE;                                                                    \
+    REGFW_DETAIL_AUTO_COUNTER_BASE                                                                \
     REGFW_DETAIL_INIT_CTOR explicit TYPE(::reg::RegScope scope);                                   \
     REGFW_DETAIL_INIT_CTOR TYPE(TYPE&&) noexcept = default;                                        \
     REGFW_DETAIL_INIT_CTOR TYPE& operator=(TYPE&&) noexcept = default;                             \
