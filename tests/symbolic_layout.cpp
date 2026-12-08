@@ -158,6 +158,7 @@ void differential() {
             dynamic.load(saved);
         }
     }
+    CHECK(fast->vf[0].metadata().size() == 4);
     CHECK(fast.save() == dynamic.save());
     // Read and write halves of wide transactions survive snapshots, with shared aliases.
     shift = 0;
@@ -380,7 +381,7 @@ void selected_nested() {
     CHECK(b.map().mmio_write(A + 4, 91).success());
     CHECK(b->outer[1].inner[1].X.ref() == 91 && b->outer[0].inner[1].X.ref() == 0);
 }
-static_assert(reg::detail::automatic_member_count<Private>() == 4);
+static_assert(reg::detail::automatic_member_count<Private>() == 0);
 static_assert(reg::detail::automatic_member_count<Layout<true>>() == 3);
 
 struct NamedConstructors : reg::Bundle {

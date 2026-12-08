@@ -758,7 +758,6 @@ struct ResetRequest {
 };
 enum class RegisterAlignment { Natural, RegisterBase };
 struct RegisterAccessWidthPolicy {
-    friend struct detail::FormulaBuild;
     friend class RegisterMap;
     unsigned allowed{15};
     RegisterAlignment alignment{RegisterAlignment::Natural};

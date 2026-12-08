@@ -321,6 +321,240 @@ void FormulaDecoder::install_dynamic(RegisterMap* map,
 }
 
 // ---------------------------------------------------------------------------
+// build_formula_plan: non-template geometry & binding plan from EntityStates.
+// ---------------------------------------------------------------------------
+namespace {
+std::uint32_t build_array_spec(const EntityState& node,
+                               std::vector<FormulaArraySpec>& arrays,
+                               std::vector<std::vector<ElementRecord>>& sparse_tables) {
+    const auto occupied = std::max((node.value_size + 3u) & ~3u, 4u);
+    const auto rank = node.dims.size();
+    const auto count = static_cast<std::uint32_t>(node.element_count());
+    const auto& strides = node.layout().strides;
+
+    std::array<std::size_t, MAX_REG_DIMS> axes{};
+    for (std::size_t d = 0; d < rank; ++d)
+        axes[d] = d;
+    for (std::size_t d = 1; d < rank; ++d) {
+        auto j = d;
+        while (j && strides[axes[j]] < strides[axes[j - 1]]) {
+            std::swap(axes[j], axes[j - 1]);
+            --j;
+        }
+    }
+
+    bool monotone = true;
+    std::uint64_t mspan = occupied;
+    for (std::size_t d = 0; d < rank; ++d) {
+        const auto k = axes[d];
+        if (node.dims[k] == 1)
+            continue;
+        if (strides[k] < mspan || strides[k] > (UINT64_MAX - mspan) / (node.dims[k] - 1)) {
+            monotone = false;
+            break;
+        }
+        mspan = (node.dims[k] - 1) * strides[k] + mspan;
+    }
+
+    bool linear_order = true;
+    std::ptrdiff_t prev = PTRDIFF_MAX;
+    for (std::size_t d = 0; d < rank; ++d) {
+        const auto k = static_cast<std::ptrdiff_t>(axes[d]);
+        if (node.dims[axes[d]] != 1) {
+            if (k >= prev) {
+                linear_order = false;
+                break;
+            }
+            prev = k;
+        }
+    }
+
+    FormulaArraySpec spec{};
+    spec.count = count;
+    spec.occupied = occupied;
+    spec.rank = static_cast<std::uint8_t>(rank);
+    spec.monotone = monotone;
+    spec.dense = monotone && linear_order && rank == 1 && strides[0] == occupied;
+
+    std::array<std::uint64_t, MAX_REG_DIMS> multiplier{};
+    std::uint64_t product = 1;
+    for (std::size_t d = rank; d-- > 0;) {
+        multiplier[d] = product;
+        product *= node.dims[d];
+    }
+    for (std::size_t d = 0; d < rank; ++d) {
+        const auto axis = axes[d];
+        spec.strides_asc[d] = strides[axis];
+        spec.extents_asc[d] = static_cast<std::uint32_t>(node.dims[axis]);
+        spec.multiplier[d] = multiplier[axis];
+        spec.strides_decl[axis] = strides[axis];
+        spec.extents_decl[axis] = static_cast<std::uint32_t>(node.dims[axis]);
+    }
+
+    if (count == 1) {
+        spec.kind = FormulaDecodeKind::Scalar;
+        spec.span = occupied;
+    } else if (spec.dense) {
+        spec.kind = FormulaDecodeKind::Dense;
+        spec.span = std::uint64_t(count) * occupied;
+    } else if (monotone) {
+        spec.kind = FormulaDecodeKind::Monotone;
+        spec.span = mspan;
+    } else {
+        if (count > 16384)
+            throw Error("formula layout: UnsupportedGeometry (non-monotone register shape "
+                        "needs a per-element record table larger than 16384)",
+                        ErrorKind::Configuration,
+                        node.declaration_location);
+        const auto& addrs = node.layout().local_addresses;
+        std::vector<ElementRecord> records;
+        records.reserve(count);
+        for (std::uint32_t k = 0; k < count; ++k)
+            records.push_back({addrs[k] - addrs.front(), k});
+        std::sort(records.begin(), records.end(), [](const auto& a, const auto& b) {
+            return a.offset < b.offset || (a.offset == b.offset && a.linear < b.linear);
+        });
+        for (std::size_t k = 1; k < records.size(); ++k)
+            if (records[k].offset - records[k - 1].offset < occupied)
+                throw Error("formula layout: SelfOverlap (one declaration maps elements onto "
+                            "the same bytes)",
+                            ErrorKind::Configuration,
+                            node.declaration_location);
+        spec.span = records.back().offset + occupied;
+        spec.kind = FormulaDecodeKind::Table;
+        sparse_tables.push_back(std::move(records));
+        spec.sparse = sparse_tables.back();
+    }
+
+    for (std::uint32_t i = 0; i < arrays.size(); ++i) {
+        const auto& o = arrays[i];
+        if (o.count == spec.count && o.occupied == spec.occupied && o.monotone == spec.monotone &&
+            o.rank == spec.rank && o.kind == spec.kind && o.dense == spec.dense &&
+            o.strides_asc == spec.strides_asc && o.extents_asc == spec.extents_asc &&
+            o.strides_decl == spec.strides_decl && o.extents_decl == spec.extents_decl &&
+            o.sparse.size() == spec.sparse.size() &&
+            std::equal(o.sparse.begin(),
+                       o.sparse.end(),
+                       spec.sparse.begin(),
+                       [](const ElementRecord& x, const ElementRecord& y) {
+                           return x.offset == y.offset && x.linear == y.linear;
+                       })) {
+            if (spec.kind == FormulaDecodeKind::Table)
+                sparse_tables.pop_back();
+            return i;
+        }
+    }
+    arrays.push_back(spec);
+    return static_cast<std::uint32_t>(arrays.size() - 1);
+}
+} // namespace
+
+RuntimeFormulaPlan RuntimeFormulaPlan::build(std::vector<StaticScope> scopes, void* root) {
+    RuntimeFormulaPlan out;
+    out.scopes = std::move(scopes);
+    std::vector<std::uint32_t> identities_for(out.scopes.size(), STATIC_NONE);
+    for (std::uint32_t id = 0; id < out.scopes.size(); ++id) {
+        const auto& s = out.scopes[id];
+        if (s.parent != STATIC_NONE)
+            identities_for[id] = identities_for[s.parent];
+        if (!s.domain)
+            continue;
+        if (identities_for[id] != STATIC_NONE)
+            throw "nested static identity domains unsupported";
+        const auto stride = s.repeat_stride ? s.repeat_stride : s.size;
+        const auto base = s.base - s.repeat_index * stride;
+        std::uint32_t index = 0;
+        for (; index < out.identities.size(); ++index) {
+            const auto& v = out.identities[index];
+            if (v.base == base && v.count == s.repeat_count && v.stride == stride &&
+                v.size == s.size && v.domain == *s.domain && v.resolver_type == s.resolver_type)
+                break;
+        }
+        if (index == out.identities.size())
+            out.identities.push_back({base,
+                                      s.repeat_count,
+                                      stride,
+                                      s.size,
+                                      *s.domain,
+                                      id,
+                                      s.resolver_key,
+                                      s.resolver_name,
+                                      s.resolver_type});
+        identities_for[id] = index;
+    }
+
+    std::unordered_map<const EntityState*, std::uint32_t> binding_of;
+    for (std::uint32_t scope_id = 0; scope_id < out.scopes.size(); ++scope_id) {
+        auto& s = out.scopes[scope_id];
+        if (!s.mapping)
+            continue;
+        const auto* bundle = s.bundle(root, s.selectors);
+        if (s.verify_schema && !s.verify_schema(bundle))
+            throw Error("REG_SCHEMA must list every entity member exactly once",
+                        ErrorKind::Configuration,
+                        s.location);
+        const auto nodes = Access::entity_nodes(*bundle);
+        if (nodes.empty())
+            throw "cannot map an empty static entity group";
+        s.target_nodes = static_cast<std::uint32_t>(nodes.size());
+        const auto bundle_base = bundle->region().base();
+        const auto identity = identities_for[scope_id];
+        std::uint32_t first_binding = STATIC_NONE;
+
+        for (std::uint32_t idx = 0; idx < nodes.size(); ++idx) {
+            const auto* n = nodes[idx];
+            if (n->dynamic_declaration)
+                throw "REG_DYNAMIC requires dynamic REG_LAYOUT";
+            const auto node_base = n->layout().local_addresses.front();
+            if (node_base < bundle_base || node_base - bundle_base > s.size)
+                throw "ArithmeticOverflow: address or count arithmetic overflow";
+            const auto local_offset = node_base - bundle_base;
+            if (local_offset % 4)
+                throw "UnsupportedGeometry";
+
+            auto [it, inserted] =
+                binding_of.emplace(n, static_cast<std::uint32_t>(out.bindings.size()));
+            const auto binding = it->second;
+            if (inserted)
+                out.bindings.push_back({s.bundle,
+                                        s.selectors,
+                                        idx,
+                                        s.base + local_offset,
+                                        local_offset,
+                                        static_cast<std::uint32_t>(n->element_count()),
+                                        scope_id,
+                                        n->value_size});
+            if (first_binding == STATIC_NONE)
+                first_binding = binding;
+
+            const auto array_idx = build_array_spec(*n, out.arrays, out.sparse_tables);
+            const auto span = out.arrays[array_idx].span;
+            if (span > s.size - local_offset)
+                throw "OutOfBounds: a register element crosses its view";
+            if (identity != STATIC_NONE) {
+                const auto& family = out.identities[identity];
+                const auto at = (s.base + local_offset - family.base) % family.stride;
+                if (span > family.stride - at)
+                    throw "formula layout: IdentityBoundary (a register element crosses an "
+                          "identity family stride)";
+            }
+            const bool scalar = !n->custom_behavior && n->value_size == 4 &&
+                                n->builtin == reg::Access::Rw && (n->widths.allowed & 4) != 0 &&
+                                n->transaction_policy.independent();
+            const auto abs_base = s.base + local_offset;
+            out.mounts.push_back(
+                {abs_base, abs_base + span, binding, scope_id, array_idx, scalar});
+        }
+        s.target_binding = first_binding;
+    }
+
+    std::sort(out.mounts.begin(), out.mounts.end(), [](const auto& a, const auto& b) {
+        return a.base < b.base || (a.base == b.base && a.scope < b.scope);
+    });
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // FormulaInstaller: binds entities, installs scopes/identities/pre-access and
 // the compact decoder. Per-access aliases are assembled from the selected mount.
 // ---------------------------------------------------------------------------
@@ -398,7 +632,11 @@ class FormulaInstaller {
         std::vector<EntityState*> nodes;
         nodes.reserve(plan.bindings.size());
         for (const auto& b : plan.bindings) {
-            auto* n = b.get(root, b.selectors);
+            const auto* bundle = b.bundle(root, b.selectors);
+            const auto entity_nodes = Access::entity_nodes(*bundle);
+            if (b.node_index >= entity_nodes.size())
+                throw Error("static entity binding mismatch", ErrorKind::Configuration);
+            auto* n = entity_nodes[b.node_index];
             if (!n || n->owner != &map || n->element_count() != b.elements ||
                 n->value_size != b.width)
                 throw Error("static entity binding mismatch", ErrorKind::Configuration);
@@ -444,7 +682,8 @@ class FormulaInstaller {
             if (s.mapping) {
                 const auto* bundle = s.bundle(root, s.selectors);
                 if (Access::owner(*bundle) != &map ||
-                    Access::entity_nodes(*bundle).size() != s.target_nodes)
+                    Access::entity_nodes(*bundle).size() != s.target_nodes ||
+                    (s.verify_schema && !s.verify_schema(bundle)))
                     throw Error("REG_SCHEMA must list every entity member exactly once",
                                 ErrorKind::Configuration,
                                 s.location);

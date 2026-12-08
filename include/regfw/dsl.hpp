@@ -553,16 +553,20 @@ class RegScope {
                     detail::EntityState* node);
     detail::EntityState* reg_node(std::string_view name,
                                   const detail::RegisterConfig& spec,
-                                  const detail::StorageType& type);
+                                  const detail::StorageType& type,
+                                  bool dynamic = false);
     template <bool Wide, std::size_t R, class B, bool A>
     REGFW_DETAIL_NOINLINE detail::EntityState* reg_spec(std::string_view name,
                                                         const RegisterSpec<R, B, A>& spec,
-                                                        const detail::StorageType& type) {
-        return reg_node(name, detail::register_config<Wide>(spec), type);
+                                                        const detail::StorageType& type,
+                                                        bool dynamic = false) {
+        return reg_node(name, detail::register_config<Wide>(spec), type, dynamic);
     }
     template <class T, std::size_t R, class B, bool A>
-    REGFW_DETAIL_INIT_CTOR auto reg(std::string_view name, const RegisterSpec<R, B, A>& spec) {
-        auto* node = reg_spec<detail::wide_value_v<T>>(name, spec, detail::storage_type<T>);
+    REGFW_DETAIL_INIT_CTOR auto
+    reg(std::string_view name, const RegisterSpec<R, B, A>& spec, bool dynamic = false) {
+        auto* node =
+            reg_spec<detail::wide_value_v<T>>(name, spec, detail::storage_type<T>, dynamic);
         return RegView<T, R, !A>(node, 0);
     }
 
@@ -796,6 +800,11 @@ class Bundle {
                                             const RegisterSpec<R, B, A>& spec) {
         return scope_.template reg<T>(name, spec);
     }
+    template <class T, std::size_t R, class B, bool A>
+    REGFW_DETAIL_ALWAYS_INLINE auto declare_dynamic(std::string_view name,
+                                                    const RegisterSpec<R, B, A>& spec) {
+        return scope_.template reg<T>(name, spec, true);
+    }
     template <class B>
     auto declare_group(std::string_view name,
                        std::uint64_t offset,
@@ -884,6 +893,34 @@ inline auto scope(RegisterMap& map,
                   ResetScope reset = {}) {
     return RegScope(map, base, size, std::move(name), reset);
 }
+namespace detail {
+template <class T>
+std::size_t schema_member_nodes(const T& member) {
+    if constexpr (std::derived_from<T, Bundle>) {
+        const auto count = Access::entity_nodes(member).size();
+        if constexpr (requires { member._regfw_schema_nodes(); }) {
+            if (member._regfw_schema_nodes() != count)
+                throw Error("REG_SCHEMA must list every entity member exactly once",
+                            ErrorKind::Configuration);
+        }
+        return count;
+    } else if constexpr (requires {
+                             member.size();
+                             member[0];
+                         }) {
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < member.size(); ++i)
+            total += schema_member_nodes(member[i]);
+        return total;
+    } else {
+        return 1;
+    }
+}
+template <class B, class... Members>
+std::size_t count_schema_nodes(const B& owner, Members B::*... members) {
+    return (std::size_t{0} + ... + schema_member_nodes(owner.*members));
+}
+} // namespace detail
 } // namespace reg
 // namespace reg
 
@@ -894,13 +931,7 @@ inline auto scope(RegisterMap& map,
     ::reg::RegView<TYPE,                                                                           \
                    std::remove_cvref_t<decltype(NAME##_spec)>::rank,                               \
                    !std::remove_cvref_t<decltype(NAME##_spec)>::is_array>                          \
-        NAME = this->template declare<TYPE>(#NAME, NAME##_spec);                                   \
-    template <class RegfwOwner>                                                                    \
-    static constexpr auto _regfw_static_member(                                                    \
-        std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>) {                  \
-        return ::reg::detail::StaticRegisterMember<&RegfwOwner::NAME, NAME##_spec, TYPE>{#NAME};   \
-    }                                                                                              \
-    REGFW_DETAIL_AUTO_MEMBER(NAME)
+        NAME = this->template declare<TYPE>(#NAME, NAME##_spec)
 #define REG_DYNAMIC(NAME, TYPE, ...)                                                               \
     static inline const auto NAME##_spec = (__VA_ARGS__);                                          \
     [[maybe_unused]] static inline const ::reg::PhysicalRegisterAddress NAME##_address{            \
@@ -908,36 +939,28 @@ inline auto scope(RegisterMap& map,
     ::reg::RegView<TYPE,                                                                           \
                    std::remove_cvref_t<decltype(NAME##_spec)>::rank,                               \
                    !std::remove_cvref_t<decltype(NAME##_spec)>::is_array>                          \
-        NAME = this->template declare<TYPE>(#NAME, NAME##_spec);                                   \
-    template <class RegfwOwner>                                                                    \
-    static constexpr auto _regfw_static_member(                                                    \
-        std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>) {                  \
-        return ::reg::detail::StaticDynamicMember{#NAME};                                          \
-    }                                                                                              \
-    REGFW_DETAIL_AUTO_MEMBER(NAME)
+        NAME = this->template declare_dynamic<TYPE>(#NAME, NAME##_spec)
 #define REG_GROUP(NAME, TYPE, OFFSET, SIZE)                                                        \
     [[maybe_unused]] static inline constexpr ::reg::PhysicalAddressWindow NAME##_window{OFFSET,    \
                                                                                         SIZE};     \
     TYPE NAME = this->template declare_group<TYPE>(#NAME, OFFSET, SIZE);                           \
-    static inline constexpr auto NAME##_group_spec = ::reg::aperture(OFFSET, SIZE);                \
     template <class RegfwOwner>                                                                    \
-    static constexpr auto _regfw_static_member(                                                    \
+    static constexpr std::string_view _regfw_static_member(                                        \
         std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>) {                  \
-        return ::reg::detail::StaticBundleMember<&RegfwOwner::NAME, NAME##_group_spec>{#NAME};     \
+        return #NAME;                                                                              \
     }                                                                                              \
-    REGFW_DETAIL_AUTO_MEMBER(NAME)
+    REGFW_DETAIL_AUTO_BUNDLE(NAME)
 #define REG_REPEAT_GROUP(NAME, TYPE, COUNT, OFFSET, STRIDE, SIZE)                                  \
     [[maybe_unused]] static inline constexpr ::reg::PhysicalRepeatAddressWindow NAME##_window{     \
         OFFSET, COUNT, STRIDE, SIZE};                                                              \
     ::reg::RepeatBundle<TYPE, COUNT> NAME =                                                        \
         this->template declare_repeat_group<TYPE, COUNT>(#NAME, OFFSET, STRIDE, SIZE);             \
-    static inline constexpr auto NAME##_group_spec = ::reg::aperture(OFFSET, SIZE).stride(STRIDE); \
     template <class RegfwOwner>                                                                    \
-    static constexpr auto _regfw_static_member(                                                    \
+    static constexpr std::string_view _regfw_static_member(                                        \
         std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>) {                  \
-        return ::reg::detail::StaticBundleMember<&RegfwOwner::NAME, NAME##_group_spec>{#NAME};     \
+        return #NAME;                                                                              \
     }                                                                                              \
-    REGFW_DETAIL_AUTO_MEMBER(NAME)
+    REGFW_DETAIL_AUTO_BUNDLE(NAME)
 
 // Declarative top-level address windows; offsets are relative to their containing bundle.
 #define REG_APERTURE(NAME, TYPE, ...)                                                              \
@@ -946,11 +969,11 @@ inline auto scope(RegisterMap& map,
         NAME##_aperture_spec.offset, NAME##_aperture_spec.size};                                   \
     TYPE NAME = this->template declare_aperture<TYPE>(#NAME, NAME##_aperture_spec);                \
     template <class RegfwOwner>                                                                    \
-    static constexpr auto _regfw_static_member(                                                    \
+    static constexpr std::string_view _regfw_static_member(                                        \
         std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>) {                  \
-        return ::reg::detail::StaticBundleMember<&RegfwOwner::NAME, NAME##_aperture_spec>{#NAME};  \
+        return #NAME;                                                                              \
     }                                                                                              \
-    REGFW_DETAIL_AUTO_MEMBER(NAME)
+    REGFW_DETAIL_AUTO_BUNDLE(NAME)
 #define REG_REPEAT_APERTURE(NAME, TYPE, COUNT, ...)                                                \
     static inline constexpr auto NAME##_aperture_spec = (__VA_ARGS__);                             \
     [[maybe_unused]] static inline constexpr ::reg::PhysicalRepeatAddressWindow NAME##_window{     \
@@ -961,11 +984,11 @@ inline auto scope(RegisterMap& map,
     ::reg::RepeatBundle<TYPE, COUNT> NAME =                                                        \
         this->template declare_repeat_aperture<TYPE, COUNT>(#NAME, NAME##_aperture_spec);          \
     template <class RegfwOwner>                                                                    \
-    static constexpr auto _regfw_static_member(                                                    \
+    static constexpr std::string_view _regfw_static_member(                                        \
         std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>) {                  \
-        return ::reg::detail::StaticBundleMember<&RegfwOwner::NAME, NAME##_aperture_spec>{#NAME};  \
+        return #NAME;                                                                              \
     }                                                                                              \
-    REGFW_DETAIL_AUTO_MEMBER(NAME)
+    REGFW_DETAIL_AUTO_BUNDLE(NAME)
 
 #define REG_ENTITY(NAME, TYPE, ...)                                                                \
     static_assert(std::derived_from<TYPE, ::reg::RegEntityBundle>,                                 \
@@ -1008,8 +1031,10 @@ inline auto scope(RegisterMap& map,
     }                                                                                              \
     REGFW_DETAIL_INIT_CTOR TYPE::~TYPE() = default
 
-// End the literal member list of an entity used by REG_STATIC_LAYOUT.
+// Optional explicit member check for static layouts.
 #define REG_SCHEMA(...)                                                                            \
-    static constexpr auto _regfw_static_schema() {                                                 \
-        return ::reg::detail::static_schema<RegBundleType __VA_OPT__(, ) __VA_ARGS__>();           \
+    std::size_t _regfw_schema_nodes() const {                                                      \
+        static_assert(::reg::detail::static_unique_members<__VA_ARGS__>(),                         \
+                      "duplicate REG_SCHEMA member");                                              \
+        return ::reg::detail::count_schema_nodes(*this __VA_OPT__(, ) __VA_ARGS__);                \
     }

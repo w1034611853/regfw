@@ -16,10 +16,10 @@ struct StaticIndexRule {
 inline constexpr std::uint32_t STATIC_NONE = UINT32_MAX;
 enum class StaticFlow : std::uint8_t { Generic, Scalar32, Identity };
 struct StaticBinding {
-    EntityState* (*get)(void*, const std::array<std::uint32_t, MAX_REG_DIMS>&);
+    const Bundle* (*bundle)(void*, const std::array<std::uint32_t, MAX_REG_DIMS>&){};
     std::array<std::uint32_t, MAX_REG_DIMS> selectors{};
-    std::uint64_t canonical_base{}, local_offset{}, hash{};
-    std::string_view path_type;
+    std::uint32_t node_index{};
+    std::uint64_t canonical_base{}, local_offset{};
     std::uint32_t elements{}, scope{};
     unsigned width{};
 };
@@ -39,6 +39,7 @@ struct StaticScope {
     bool mapping{}, reserved{}, repeated{};
     std::source_location location;
     const Bundle* (*bundle)(void*, const std::array<std::uint32_t, MAX_REG_DIMS>&){};
+    bool (*verify_schema)(const Bundle*){};
     std::array<std::uint32_t, MAX_REG_DIMS> selectors{};
     std::uint32_t target_binding = STATIC_NONE, target_nodes{};
 };

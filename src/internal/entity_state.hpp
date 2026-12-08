@@ -112,6 +112,7 @@ struct EntityState {
     reg::Access builtin{reg::Access::Rw};
     bool custom_behavior{};
     bool declared_array{};
+    bool dynamic_declaration{};
     bool is_wide() const {
         return value_size > 8;
     }

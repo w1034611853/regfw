@@ -1,40 +1,23 @@
 #pragma once
-// Literal declarations used by the optional consteval layout compiler.
+// Bundle-level symbol metadata used by the optional compiled layout frontend.
+// Register leaves never participate in templates, tuple schemas, or overloads.
 namespace reg::detail {
-template <auto Member, const auto& Spec, class T>
-struct StaticRegisterMember {
-    static constexpr auto member = Member;
-    static constexpr const auto& spec = Spec;
-    using Value = T;
-    std::string_view name;
-};
-template <auto Member, const auto& Spec>
-struct StaticBundleMember {
-    static constexpr auto member = Member;
-    static constexpr const auto& spec = Spec;
-    std::string_view name;
-};
-template <class...>
-struct StaticUnique : std::true_type {};
-template <class T, class... Rest>
-struct StaticUnique<T, Rest...>
-    : std::bool_constant<(!std::same_as<T, Rest> && ...) && StaticUnique<Rest...>::value> {};
-template <class B, auto... Members>
-constexpr auto static_schema() {
-    static_assert(StaticUnique<std::integral_constant<decltype(Members), Members>...>::value,
-                  "duplicate REG_SCHEMA member");
-    return std::tuple{B::template _regfw_static_member<B>(
-        std::integral_constant<decltype(Members), Members>{})...};
-}
-struct StaticDynamicMember {
-    std::string_view name;
-};
-} // namespace reg::detail
+template <auto Member>
+inline constexpr unsigned char StaticMemberIdentity{};
 
-namespace reg::detail {
-// Each declaration probes only declarations preceding it. The probe lambda has
-// its own type, so no incomplete-class query is cached across declarations.
-// No global counter, line number, friend injection or runtime registration.
+template <auto... Members>
+consteval bool static_unique_members() {
+    constexpr std::array<const void*, sizeof...(Members)> identities{
+        static_cast<const void*>(&StaticMemberIdentity<Members>)...};
+    for (std::size_t i = 0; i < identities.size(); ++i)
+        for (std::size_t j = i + 1; j < identities.size(); ++j)
+            if (identities[i] == identities[j])
+                return false;
+    return true;
+}
+
+// Each child bundle probes only child bundles preceding it. No global counter,
+// line number, friend injection, or runtime registration.
 template <std::size_t I>
 struct DeclarationIndex {};
 template <std::size_t I, class F>
@@ -63,17 +46,6 @@ consteval std::size_t automatic_member_count() {
         return {};
     });
 }
-template <class B, std::size_t... I>
-constexpr auto automatic_schema(std::index_sequence<I...>) {
-    return std::tuple{B::template _regfw_auto_member<B>(DeclarationIndex<I>{})...};
-}
-template <class B>
-constexpr auto declared_schema() {
-    if constexpr (requires { B::_regfw_static_schema(); })
-        return B::_regfw_static_schema();
-    else
-        return automatic_schema<B>(std::make_index_sequence<automatic_member_count<B>()>{});
-}
 struct SymbolSelectors {
     std::array<std::uint32_t, MAX_REG_DIMS> indices{};
     unsigned count{};
@@ -84,19 +56,13 @@ template <class Path, auto Member>
 using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 } // namespace reg::detail
 
-#define REGFW_DETAIL_AUTO_MEMBER(NAME)                                                             \
+#define REGFW_DETAIL_AUTO_BUNDLE(NAME)                                                             \
     static constexpr auto _regfw_##NAME##_ordinal =                                                \
         ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) {            \
             return {};                                                                             \
         });                                                                                        \
     static auto _regfw_auto_probe(::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal + 1>)    \
         -> std::true_type;                                                                         \
-    template <class RegfwOwner>                                                                    \
-    static constexpr auto _regfw_auto_member(                                                      \
-        ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal>) {                                \
-        return _regfw_static_member<RegfwOwner>(                                                   \
-            std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>{});             \
-    }                                                                                              \
     template <class RegfwOwner, class RegfwPath>                                                   \
     struct _regfw_##NAME##_symbol {                                                                \
         ::reg::detail::SymbolMemberValueT<RegfwPath, &RegfwOwner::NAME> NAME;                      \

@@ -294,7 +294,8 @@ void RegScope::finish_reg(std::string_view name,
 
 detail::EntityState* RegScope::reg_node(std::string_view name,
                                         const detail::RegisterConfig& spec,
-                                        const detail::StorageType& type) {
+                                        const detail::StorageType& type,
+                                        bool dynamic) {
     if (view_only_)
         throw Error("RegViewBundle cannot create RegEntity storage: " + std::string(name),
                     ErrorKind::Configuration);
@@ -306,6 +307,7 @@ detail::EntityState* RegScope::reg_node(std::string_view name,
                                   instance,
                                   default_reset_scope,
                                   storage_only_);
+    node->dynamic_declaration = dynamic;
     node->layout().layout_scope = reset_set->layout_scope;
     finish_reg(name, addresses, std::max(((type.bits + 7) / 8 + 3) & ~3u, 4u), node);
     return node;

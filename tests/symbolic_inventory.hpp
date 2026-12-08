@@ -133,7 +133,7 @@ struct InventoryWords : reg::RegEntityBundle {
     REG(R127, std::uint32_t, reg::at(508));
     REG(R128, std::uint32_t, reg::at(512));
 };
-static_assert(reg::detail::automatic_member_count<InventoryWords>() == 129);
+static_assert(reg::detail::automatic_member_count<InventoryWords>() == 0);
 struct Inventory : reg::Bundle {
     REG_BUNDLE(Inventory);
     REG_ENTITY(words, InventoryWords);
@@ -143,4 +143,5 @@ struct Inventory : reg::Bundle {
     });
 };
 using InventoryBank = reg::RegisterBank<Inventory>;
+static_assert(reg::detail::automatic_member_count<Inventory>() == 1);
 std::uint32_t other_translation_unit(InventoryBank&);
