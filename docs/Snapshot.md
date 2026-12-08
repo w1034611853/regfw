@@ -87,7 +87,7 @@ reg_bank.save(writer);
 
 **流兼容性**：旧版 bank 流不是 compact v1，不自动兼容。跨此版本更新应重新生成快照；确需保留旧快照时，先用旧版 Writer/Reader 对应代码将其解析成 VersionedSnapshot v2，再通过显式 `load(snapshot)` 恢复并重新保存。无参 save() 的 v2 对象接口未删除。紧凑流仍沿用现有 archive 的 Host 原生 uint64 表示，不新增跨端序承诺。
 
-Bytes 入口仍计入父 archive 的总字节预算，默认 256 MiB 上限没有提高。读入前用本地布局推导最大 payload 长度，拒绝超长声明；短读须由 module_var_load 报错。测试覆盖新/旧 archive 接口字节一致、批量 IO 次数、9 实例实际尺寸、只读值、别名、损坏流以及半读半写恢复。规模对比见 [固定生命周期与快照测量](Performance-Fixed-Lifetime.md)。
+Bytes 入口仍计入父 archive 的总字节预算，默认 256 MiB 上限没有提高。读入前用本地布局推导最大 payload 长度，拒绝超长声明；短读须由 module_var_load 报错。测试覆盖新/旧 archive 接口字节一致、批量 IO 次数、9 实例实际尺寸、只读值、别名、损坏流以及半读半写恢复。早期规模对比归档在 [v0.38.0-sync](https://github.com/w1034611853/regfw/blob/v0.38.0-sync/docs/Performance-Fixed-Lifetime.md)。
 
 ## 校验与错误恢复
 

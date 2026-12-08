@@ -75,17 +75,11 @@ if(REGFW_BUILD_TESTS)
   target_include_directories(regfw_layout_report_test PRIVATE examples)
   target_link_libraries(regfw_layout_report_test PRIVATE regfw::regfw)
   add_test(NAME layout_report COMMAND regfw_layout_report_test)
-  foreach(test IN ITEMS init_validation resolver_safety resolver_lifetime entity_view view_validation diagnostics read_callbacks index_mapping logging address_view view_pre_access fast_path dispatch_index static_layout symbolic_layout mapped_logging formula_diff formula_geometry formula_golden formula_fastpaths formula_regressions)
+  foreach(test IN ITEMS formula_suite static_suite view_suite dispatch_suite formula_golden resolver_safety diagnostics logging address_view fast_path mapped_logging)
     add_executable(regfw_${test}_test tests/${test}.cpp)
     target_link_libraries(regfw_${test}_test PRIVATE regfw::regfw)
     add_test(NAME ${test} COMMAND regfw_${test}_test)
   endforeach()
-
-  # Geometry errors formerly checked by the consteval compiler are now
-  # validated by the native single-pass installer without changing DSL usage.
-  add_executable(regfw_static_runtime_errors_test tests/static_runtime_errors.cpp)
-  target_link_libraries(regfw_static_runtime_errors_test PRIVATE regfw::regfw)
-  add_test(NAME static_runtime_errors COMMAND regfw_static_runtime_errors_test)
 
   add_executable(regfw_snapshot_test tests/snapshot.cpp)
   target_include_directories(regfw_snapshot_test PRIVATE extras tests/snapshot_backend)

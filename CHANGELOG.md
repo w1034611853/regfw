@@ -8,7 +8,7 @@
 - 交错数组统一使用排序表，在配置时检查重叠和容量。
 - MMIO 内部校验失败直接返回状态，映射访问按需构造回调信息和错误诊断。
 - 全局身份 resolver 在转换为 `uint32_t` 前拒绝负值和溢出值。
-- 迁移清单、性能对照和验证记录见[同步架构精简报告](docs/Performance-Architecture-Sync.md)。
+- 迁移清单、性能对照和验证记录归档见[同步架构精简报告](https://github.com/w1034611853/regfw/blob/v0.38.0-sync/docs/Performance-Architecture-Sync.md)。
 
 ## 0.37.0
 
@@ -24,7 +24,7 @@
 - Search compact View keys, skip overlap traversal for isolated Views, and check only each selected View's intersecting Reserve indices.
 - Retain the existing sparse hash lookup: the flat-table candidate regressed common sparse layouts, and a cheaper hash clustered on legal strides.
 - Allocate legacy page directories on first insertion, bucket geometry candidates before exact comparison, merge proven contiguous claims, and prune sorted Reserve validation.
-- Preserve public APIs, callback info semantics, layout validation and snapshot format. See [implementation and paired measurements](docs/Performance-Compact-Dispatch.md).
+- Preserve public APIs, callback info semantics, layout validation and snapshot format. See [implementation and paired measurements](https://github.com/w1034611853/regfw/blob/v0.38.0-sync/docs/Performance-Compact-Dispatch.md).
 
 **Synchronous fixed-lifetime performance branch (2026-11-18).**
 
@@ -32,7 +32,7 @@
 - Remove RegView lifetime reference counting, per-access callable retention and borrow/reentry guards. Devices must keep banks alive and use them serially without same-map reentry.
 - Serialize banks in archive/QEMU streams as compact v1: layout hash, actual-width values and active transactions, without schema details. Preserve read-only device state and resumable transactions. The in-memory VersionedSnapshot v2 API remains available; old bank streams require explicit conversion or regeneration.
 - Provide optional bulk archive IO while retaining compatibility with archives exposing only operator(). Preserve the total byte budget and validate before committing restored state.
-- See [measurements and integration](docs/Performance-Fixed-Lifetime.md). No main-branch asynchronous queue changes are included.
+- See [measurements and integration](https://github.com/w1034611853/regfw/blob/v0.38.0-sync/docs/Performance-Fixed-Lifetime.md). No main-branch asynchronous queue changes are included.
 
 Original 0.37.0 release:
 

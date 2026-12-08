@@ -28,5 +28,5 @@
 或在旧 SDK 中还原为 `VersionedSnapshot` 后显式加载。设备 FIFO、路由表等外部状态在父对象中保存。
 升级时配套重编译库和设备，流协议和批量 IO 接入见[快照](Snapshot.md)。
 
-完整旧接口删除清单和验证见[同步架构精简](Performance-Architecture-Sync.md)。更早的迁移记录见
-[同步版发布标签中的迁移文档](https://github.com/w1034611853/regfw/tree/v0.38.0-sync/docs/Migration.md)。
+早期旧接口删除清单和迁移记录归档在
+[v0.38.0-sync](https://github.com/w1034611853/regfw/tree/v0.38.0-sync/docs)。

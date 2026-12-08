@@ -305,4 +305,4 @@ reg_bank.map().set_pre_access(CheckBusiness,
 
 钩子列表在构建时预编译，无钩子的记录为空指针；MMIO 不按 View 数量扫描。函数、捕获对象和钩子链不保存到 bank 快照；恢复前按设备初始化流程重建布局并绑定，外部业务状态由父对象保存。
 
-View pre_access 的测量方法、完整数据和适用边界见 [钩子性能分析](Performance-Hooks.md)。完整可运行命名钩子示例见 [view_pre_access.cpp](snippets/view_pre_access.cpp)。
+View pre_access 的性能复测入口见 [性能与复测](Performance.md)。完整可运行命名钩子示例见 [view_pre_access.cpp](snippets/view_pre_access.cpp)。

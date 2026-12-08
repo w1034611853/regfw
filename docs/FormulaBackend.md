@@ -19,7 +19,7 @@ REG/Entity/Bundle declaration + View DSL
 - 每个 EntityLayout 字表记录预计算定位，完整 `RegElementIndex` 按需从实体布局取用。每个 VF/View 绑定自己的 EntityState、Policy、PreAccess、Identity、Callback slot。resolver 结果逐次求值。
 - 采用精确 REG 字节占用与优先级/Reserve 检查；View 外包范围交叉时，空洞仍可穿透。
 - Hash 目前按每个 4 字节可访问 lane 建键：512-bit 寄存器 16 条键，2048-bit 寄存器 64 条。运行时内存和安装时间与实际有效 lane 数有关；绝不按照完整 AddressSpace 字节跨度分配。
-- 同步分支的平坦寄存器也安装一个默认根 View，和显式 AddressSpace 共用 FormulaDecoder。MMIO 解码与校验通过错误结果传递失败。改动和验证见 [同步架构精简报告](Performance-Architecture-Sync.md)。
+- 同步分支的平坦寄存器也安装一个默认根 View，和显式 AddressSpace 共用 FormulaDecoder。MMIO 解码与校验通过错误结果传递失败。
 
 ## 源码模块
 
@@ -33,5 +33,5 @@ REG/Entity/Bundle declaration + View DSL
 
 共享几何、地址空洞和非单调数组由 `formula_geometry`、`formula_regressions` 和
 `formula_fastpaths` 验证。 `formula_diff` 比较动态和静态布局的结果，
-`formula_golden` 对比冻结的可见地址记录。当前性能与容量取舍见
-[同步架构精简报告](Performance-Architecture-Sync.md)。
+`formula_golden` 对比冻结的可见地址记录。当前基准入口见
+[性能与复测](Performance.md)。

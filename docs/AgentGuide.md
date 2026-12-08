@@ -71,7 +71,7 @@
 
 `bank->xxx` / `(*bank).xxx` 取得 bundle 成员；`bank.map()` 取得 map。`reg::space(size).name(name).root(root_name).logger(logger).reset_scope(scope)` 设置构建参数。`.finalize()` 可以在构建时直接 finish，但有必需 resolver 时通常不适合，因为还来不及绑定。
 
-同步版用于单线程设备：view 的创建、复制、销毁、访问与 Bank 生命周期必须串行执行。RegView 不维护引用计数，不检测 bank 是否已销毁。无需更改 `.at()`、`.ref()`、`.bits` 或回调 API，升级时必须一起重编译头文件和库。性能与集成说明见 [Performance-Handles](Performance-Handles.md)。
+同步版用于单线程设备：view 的创建、复制、销毁、访问与 Bank 生命周期必须串行执行。RegView 不维护引用计数，不检测 bank 是否已销毁。无需更改 `.at()`、`.ref()`、`.bits` 或回调 API，升级时必须一起重编译头文件和库。性能与集成说明见 [性能与复测](Performance.md)。
 
 bank 移动时底层对象地址保持稳定；现有 view 和 C bridge 仍指向同一底层对象。`bank.clear()` / 销毁会使 view 失效，此后不得再访问；之前取得的原生引用/指针仍遵循 C++ 生命周期规则，不能指望框架保护悬空引用。lambda 捕获的设备、FIFO、logger 必须活得足够久；临时 `info` 和其中的引用不能保留到异步任务。
 
@@ -1212,7 +1212,7 @@ REG 宏同时生成 `NAME_spec` 和 `NAME_address`。例如 §3 中的 `CoreRegs
 
 ### 文档验证记录
 
-四个 runnable 程序是文档中的回归样例；完整快照另由 tests/snapshot.cpp 验证原有 vmstate_fields/module_var_* 字段流与分拍续传。最新构建与测试记录见[同步版验证](Performance-Architecture-Sync.md#构建与兼容验证)。
+四个 runnable 程序是文档中的回归样例；完整快照另由 tests/snapshot.cpp 验证原有 vmstate_fields/module_var_* 字段流与分拍续传。性能复测入口见[性能与复测](Performance.md)。
 
 ### 文档维护契约
 

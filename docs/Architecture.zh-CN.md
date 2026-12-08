@@ -78,4 +78,4 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix /tmp/regfw-install
 ```
 
-构建验证和性能对照见[同步架构精简](Performance-Architecture-Sync.md)。
+构建验证和性能对照方法见[性能与复测](Performance.md)。
