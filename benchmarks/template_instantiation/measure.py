@@ -57,7 +57,7 @@ def parse_time_report(text):
     for line in text.splitlines():
         for prefix, key in labels.items():
             if line.strip().startswith(prefix):
-                values = re.findall(r"(?<![A-Za-z])\\d+(?:\\.\\d+)?", line.split(":", 1)[-1])
+                values = re.findall(r"(?<![A-Za-z])\d+(?:\.\d+)?", line.split(":", 1)[-1])
                 if prefix == "TOTAL" and len(values) >= 3:
                     result[key] = float(values[2])
                 elif len(values) >= 5:
