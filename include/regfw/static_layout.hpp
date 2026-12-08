@@ -284,17 +284,39 @@ constexpr std::string_view static_path_reason(StaticPathStatus s) {
     }
     return "unknown";
 }
-// Evaluated once per register declaration type and shared by every mount of
-// that declaration: element count, occupied packing, the stride-ascending
-// axes permutation and the monotonicity proof for direct element iteration.
+// The key contains only layout geometry. Different register declarations with
+// the same value width, rank, dimensions and strides share one compile-time
+// shape and one runtime element plan.
+struct StaticRegisterGeometryKey {
+    unsigned width{};
+    unsigned rank{};
+    std::array<std::uint64_t, MAX_REG_DIMS> dimensions{};
+    std::array<std::uint64_t, MAX_REG_DIMS> stride_bytes{};
+    constexpr bool operator==(const StaticRegisterGeometryKey&) const = default;
+};
+
 template <class D>
-struct StaticRegisterShape {
-    static constexpr auto& spec = D::spec;
-    using Value = typename D::Value;
-    static constexpr unsigned width = value_bits<Value> / 8, occupied = (width + 3u) & ~3u;
+consteval StaticRegisterGeometryKey static_register_geometry_key() {
+    StaticRegisterGeometryKey key{};
+    key.width = value_bits<typename D::Value> / 8;
+    key.rank = D::spec.rank;
+    for (std::size_t d = 0; d < key.rank; ++d) {
+        key.dimensions[d] = D::spec.dimensions[d];
+        key.stride_bytes[d] = D::spec.stride_bytes[d];
+    }
+    return key;
+}
+
+// Evaluated once per distinct register geometry, not once per declaration type.
+template <StaticRegisterGeometryKey Geometry>
+struct StaticRegisterGeometry {
+    static constexpr unsigned width = Geometry.width;
+    static constexpr unsigned occupied = (width + 3u) & ~3u;
+    static constexpr unsigned rank = Geometry.rank;
     static constexpr std::uint32_t count = [] {
         std::uint32_t n = 1;
-        for (auto d : spec.dimensions) {
+        for (std::size_t i = 0; i < rank; ++i) {
+            const auto d = Geometry.dimensions[i];
             if (!d || d > UINT32_MAX || n > UINT32_MAX / d)
                 throw "static register dimension overflow";
             n *= d;
@@ -304,11 +326,11 @@ struct StaticRegisterShape {
     static constexpr auto axes = [] {
         // Sorted by stride, allowing transposed dimensions and extent 1.
         std::array<std::size_t, MAX_REG_DIMS> out{};
-        for (std::size_t d = 0; d < spec.rank; ++d)
+        for (std::size_t d = 0; d < rank; ++d)
             out[d] = d;
-        for (std::size_t d = 1; d < spec.rank; ++d) {
+        for (std::size_t d = 1; d < rank; ++d) {
             auto j = d;
-            while (j && spec.stride_bytes[out[j]] < spec.stride_bytes[out[j - 1]]) {
+            while (j && Geometry.stride_bytes[out[j]] < Geometry.stride_bytes[out[j - 1]]) {
                 std::swap(out[j], out[j - 1]);
                 --j;
             }
@@ -320,26 +342,26 @@ struct StaticRegisterShape {
     // stride to clear the full inner span so digit rollovers never step back.
     static constexpr bool monotone = [] {
         std::uint64_t span = occupied;
-        for (std::size_t d = 0; d < spec.rank; ++d) {
+        for (std::size_t d = 0; d < rank; ++d) {
             const auto k = axes[d];
-            if (spec.dimensions[k] == 1)
+            if (Geometry.dimensions[k] == 1)
                 continue;
-            if (spec.stride_bytes[k] < span)
+            if (Geometry.stride_bytes[k] < span)
                 return false;
-            if (spec.stride_bytes[k] > (UINT64_MAX - span) / (spec.dimensions[k] - 1))
+            if (Geometry.stride_bytes[k] > (UINT64_MAX - span) / (Geometry.dimensions[k] - 1))
                 return false;
-            span = (spec.dimensions[k] - 1) * spec.stride_bytes[k] + span;
+            span = (Geometry.dimensions[k] - 1) * Geometry.stride_bytes[k] + span;
         }
         return true;
     }();
     // Bounding span of all element intervals; equals occupied for scalars.
     static constexpr std::uint64_t span = monotone ? [] {
         std::uint64_t s = occupied;
-        for (std::size_t d = 0; d < spec.rank; ++d) {
+        for (std::size_t d = 0; d < rank; ++d) {
             const auto k = axes[d];
-            if (spec.dimensions[k] == 1)
+            if (Geometry.dimensions[k] == 1)
                 continue;
-            s = (spec.dimensions[k] - 1) * spec.stride_bytes[k] + s;
+            s = (Geometry.dimensions[k] - 1) * Geometry.stride_bytes[k] + s;
         }
         return s;
     }()
@@ -348,38 +370,54 @@ struct StaticRegisterShape {
     // the non-unit axes appear in descending declaration order.
     static constexpr bool linear_order = [] {
         std::ptrdiff_t previous = PTRDIFF_MAX;
-        for (std::size_t d = 0; d < spec.rank; ++d) {
+        for (std::size_t d = 0; d < rank; ++d) {
             const auto k = static_cast<std::ptrdiff_t>(axes[d]);
-            if (spec.dimensions[axes[d]] != 1 && k >= previous)
+            if (Geometry.dimensions[axes[d]] != 1 && k >= previous)
                 return false;
-            if (spec.dimensions[axes[d]] != 1)
+            if (Geometry.dimensions[axes[d]] != 1)
                 previous = k;
         }
         return true;
     }();
 };
-// Non-monotone element tables are built once per declaration type at runtime.
-// In particular, the compiler never constexpr-sorts thousands of offsets.
+
+// A declaration wrapper retains its own source location while forwarding all
+// geometry calculations to the shared key specialization.
 template <class D>
-const std::vector<ElementRecord>& static_sparse_order() {
-    static const auto records = [] {
-        using Shape = StaticRegisterShape<D>;
+struct StaticRegisterShape {
+    static constexpr auto& spec = D::spec;
+    using Value = typename D::Value;
+    static constexpr auto geometry = static_register_geometry_key<D>();
+    using Shared = StaticRegisterGeometry<geometry>;
+    static constexpr unsigned width = Shared::width, occupied = Shared::occupied;
+    static constexpr std::uint32_t count = Shared::count;
+    static constexpr bool monotone = Shared::monotone;
+    static constexpr std::uint64_t span = Shared::span;
+    static constexpr bool linear_order = Shared::linear_order;
+};
+
+// Non-monotone element tables are shared by geometry. In particular, the
+// compiler never constexpr-sorts thousands of offsets per register declaration.
+template <StaticRegisterGeometryKey Geometry>
+const std::vector<ElementRecord>& static_sparse_order_for_geometry(std::source_location location) {
+    static const auto records = [location] {
+        using Shape = StaticRegisterGeometry<Geometry>;
         std::vector<ElementRecord> out;
         if constexpr (!Shape::monotone) {
             if (Shape::count > 16384)
                 throw Error("formula layout: UnsupportedGeometry (non-monotone register shape "
                             "needs a per-element record table larger than 16384)",
                             ErrorKind::Configuration,
-                            Shape::spec.location);
+                            location);
             out.reserve(Shape::count);
             for (std::uint32_t k = 0; k < Shape::count; ++k) {
                 std::uint64_t rest = k, offset = 0;
-                for (std::size_t d = Shape::spec.rank; d-- > 0;) {
-                    const auto i = rest % Shape::spec.dimensions[d];
-                    rest /= Shape::spec.dimensions[d];
-                    if (i && Shape::spec.stride_bytes[d] > (UINT64_MAX - offset) / i)
+                for (std::size_t d = Shape::rank; d-- > 0;) {
+                    const auto i = rest % Geometry.dimensions[d];
+                    rest /= Geometry.dimensions[d];
+                    if (i && Geometry.stride_bytes[d] > (UINT64_MAX - offset) / i)
                         throw "formula layout: ArithmeticOverflow (register element address)";
-                    offset += i * Shape::spec.stride_bytes[d];
+                    offset += i * Geometry.stride_bytes[d];
                 }
                 if (offset > UINT64_MAX - Shape::occupied)
                     throw "formula layout: ArithmeticOverflow (register element end)";
@@ -393,14 +431,20 @@ const std::vector<ElementRecord>& static_sparse_order() {
                     throw Error("formula layout: SelfOverlap (one declaration maps elements onto "
                                 "the same bytes)",
                                 ErrorKind::Configuration,
-                                Shape::spec.location);
+                                location);
         }
         return out;
     }();
     return records;
 }
-// Per-declaration iteration plan shared by all mounts: element cursor digits
-// (monotone) or the sorted record table (interleaved).
+
+template <class D>
+const std::vector<ElementRecord>& static_sparse_order() {
+    return static_sparse_order_for_geometry<static_register_geometry_key<D>()>(
+        StaticRegisterShape<D>::spec.location);
+}
+
+// Per-geometry iteration plan shared by all declarations with identical shape.
 struct StaticElementPlan {
     std::uint32_t count{};
     unsigned occupied{};
@@ -414,10 +458,11 @@ struct StaticElementPlan {
     std::array<std::uint64_t, MAX_REG_DIMS> linear_mult{};
     std::span<const ElementRecord> sparse_order{};
 };
-template <class D>
-const StaticElementPlan& static_element_plan() {
-    static const auto result = [] {
-        using Shape = StaticRegisterShape<D>;
+
+template <StaticRegisterGeometryKey Geometry>
+const StaticElementPlan& static_element_plan_for_geometry(std::source_location location) {
+    static const auto result = [location] {
+        using Shape = StaticRegisterGeometry<Geometry>;
         StaticElementPlan p{};
         p.count = Shape::count;
         p.occupied = Shape::occupied;
@@ -425,22 +470,28 @@ const StaticElementPlan& static_element_plan() {
         p.linear_order = Shape::linear_order;
         std::array<std::uint64_t, MAX_REG_DIMS> multiplier{};
         std::uint64_t product = 1; // from_dims linearizes with the last dimension fastest.
-        for (std::size_t d = Shape::spec.rank; d-- > 0;) {
+        for (std::size_t d = Shape::rank; d-- > 0;) {
             multiplier[d] = product;
-            product *= Shape::spec.dimensions[d];
+            product *= Geometry.dimensions[d];
         }
-        for (std::size_t i = 0; i < Shape::spec.rank; ++i) {
+        for (std::size_t i = 0; i < Shape::rank; ++i) {
             const auto a = Shape::axes[i];
-            p.digits[i] = static_cast<std::uint32_t>(Shape::spec.dimensions[a]);
-            p.steps[i] = Shape::spec.stride_bytes[a];
+            p.digits[i] = static_cast<std::uint32_t>(Geometry.dimensions[a]);
+            p.steps[i] = Geometry.stride_bytes[a];
             p.axes_map[i] = static_cast<std::uint32_t>(a);
             p.linear_mult[i] = multiplier[a];
         }
         if constexpr (!Shape::monotone)
-            p.sparse_order = static_sparse_order<D>();
+            p.sparse_order = static_sparse_order_for_geometry<Geometry>(location);
         return p;
     }();
     return result;
+}
+
+template <class D>
+const StaticElementPlan& static_element_plan() {
+    return static_element_plan_for_geometry<static_register_geometry_key<D>()>(
+        StaticRegisterShape<D>::spec.location);
 }
 // One mounted register declaration: element 0's absolute address plus the
 // shared iteration plan. The fast paths never materialize per-word data.
