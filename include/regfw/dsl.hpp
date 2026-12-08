@@ -823,6 +823,7 @@ class Bundle {
   public:
     using RegBundleBase = Bundle;
     static auto _regfw_auto_probe(detail::DeclarationIndex<0>) -> std::true_type;
+    static auto _regfw_symbol_auto_probe(detail::SymbolDeclarationIndex<0>) -> std::true_type;
     explicit Bundle(RegScope scope) : scope_(std::move(scope)) {
     }
     Bundle(Bundle&&) = default;
@@ -900,7 +901,7 @@ inline auto scope(RegisterMap& map,
         std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>) {                  \
         return ::reg::detail::StaticRegisterMember<&RegfwOwner::NAME, NAME##_spec, TYPE>{#NAME};   \
     }                                                                                              \
-    REGFW_DETAIL_AUTO_MEMBER(NAME)
+    REGFW_DETAIL_AUTO_MEMBER_NO_SYMBOL(NAME)
 #define REG_DYNAMIC(NAME, TYPE, ...)                                                               \
     static inline const auto NAME##_spec = (__VA_ARGS__);                                          \
     [[maybe_unused]] static inline const ::reg::PhysicalRegisterAddress NAME##_address{            \
@@ -914,7 +915,7 @@ inline auto scope(RegisterMap& map,
         std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>) {                  \
         return ::reg::detail::StaticDynamicMember{#NAME};                                          \
     }                                                                                              \
-    REGFW_DETAIL_AUTO_MEMBER(NAME)
+    REGFW_DETAIL_AUTO_MEMBER_NO_SYMBOL(NAME)
 #define REG_GROUP(NAME, TYPE, OFFSET, SIZE)                                                        \
     [[maybe_unused]] static inline constexpr ::reg::PhysicalAddressWindow NAME##_window{OFFSET,    \
                                                                                         SIZE};     \
