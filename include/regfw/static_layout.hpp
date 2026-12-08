@@ -300,7 +300,7 @@ consteval StaticRegisterGeometryKey static_register_geometry_key() {
     StaticRegisterGeometryKey key{};
     key.width = value_bits<typename D::Value> / 8;
     key.rank = D::spec.rank;
-    for (std::size_t d = 0; d < MAX_REG_DIMS; ++d) {
+    for (std::size_t d = 0; d < key.rank; ++d) {
         key.dimensions[d] = D::spec.dimensions[d];
         key.stride_bytes[d] = D::spec.stride_bytes[d];
     }
@@ -315,7 +315,8 @@ struct StaticRegisterGeometry {
     static constexpr unsigned rank = Geometry.rank;
     static constexpr std::uint32_t count = [] {
         std::uint32_t n = 1;
-        for (auto d : Geometry.dimensions) {
+        for (std::size_t i = 0; i < rank; ++i) {
+            const auto d = Geometry.dimensions[i];
             if (!d || d > UINT32_MAX || n > UINT32_MAX / d)
                 throw "static register dimension overflow";
             n *= d;
@@ -390,7 +391,6 @@ struct StaticRegisterShape {
     using Shared = StaticRegisterGeometry<geometry>;
     static constexpr unsigned width = Shared::width, occupied = Shared::occupied;
     static constexpr std::uint32_t count = Shared::count;
-    static constexpr auto axes = Shared::axes;
     static constexpr bool monotone = Shared::monotone;
     static constexpr std::uint64_t span = Shared::span;
     static constexpr bool linear_order = Shared::linear_order;
