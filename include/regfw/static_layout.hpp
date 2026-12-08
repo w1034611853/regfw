@@ -329,8 +329,7 @@ struct StaticRegisterGeometry {
             out[d] = d;
         for (std::size_t d = 1; d < rank; ++d) {
             auto j = d;
-            while (j && Geometry.stride_bytes[out[j]] <
-                            Geometry.stride_bytes[out[j - 1]]) {
+            while (j && Geometry.stride_bytes[out[j]] < Geometry.stride_bytes[out[j - 1]]) {
                 std::swap(out[j], out[j - 1]);
                 --j;
             }
@@ -348,8 +347,7 @@ struct StaticRegisterGeometry {
                 continue;
             if (Geometry.stride_bytes[k] < span)
                 return false;
-            if (Geometry.stride_bytes[k] >
-                (UINT64_MAX - span) / (Geometry.dimensions[k] - 1))
+            if (Geometry.stride_bytes[k] > (UINT64_MAX - span) / (Geometry.dimensions[k] - 1))
                 return false;
             span = (Geometry.dimensions[k] - 1) * Geometry.stride_bytes[k] + span;
         }
