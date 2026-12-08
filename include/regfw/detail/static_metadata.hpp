@@ -104,7 +104,7 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
     ();
 #else
 #define REGFW_DETAIL_AUTO_COUNTER_BASE
-#define REGFW_DETAIL_AUTO_ORDINAL(NAME)                                                           \
+#define REGFW_DETAIL_AUTO_ORDINAL(NAME)                                                            \
     static constexpr auto _regfw_##NAME##_ordinal =                                                \
         ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) {            \
             return {};                                                                             \
