@@ -93,6 +93,11 @@ template <class Path, auto Member>
 using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 } // namespace reg::detail
 
+#define REGFW_DETAIL_SYMBOL_COUNTER_BASE                                                        \
+    static constexpr std::size_t _regfw_symbol_counter_base = __COUNTER__;
+#define REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                       \
+    static constexpr auto _regfw_##NAME##_symbol_ordinal = __COUNTER__ - _regfw_symbol_counter_base - 1;
+
 #define REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                      \
     static constexpr auto _regfw_##NAME##_ordinal =                                                \
         ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) {            \
@@ -111,10 +116,7 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 
 #define REGFW_DETAIL_AUTO_MEMBER(NAME)                                                             \
     REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                          \
-    static constexpr auto _regfw_##NAME##_symbol_ordinal =                                         \
-        ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_symbol_auto_probe(i)) {     \
-            return {};                                                                             \
-        });                                                                                        \
+    REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                       \
     static auto _regfw_symbol_auto_probe(                                                          \
         ::reg::detail::SymbolDeclarationIndex<_regfw_##NAME##_symbol_ordinal + 1>)                 \
         -> std::true_type;                                                                         \
