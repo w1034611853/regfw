@@ -822,6 +822,7 @@ class Bundle {
 
   public:
     using RegBundleBase = Bundle;
+    using RegBundleType = Bundle;
     static auto _regfw_auto_probe(detail::DeclarationIndex<0>) -> std::true_type;
     static auto _regfw_symbol_auto_probe(detail::SymbolDeclarationIndex<0>) -> std::true_type;
     explicit Bundle(RegScope scope) : scope_(std::move(scope)) {
