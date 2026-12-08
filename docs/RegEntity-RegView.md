@@ -78,5 +78,3 @@ struct CommandRegs : reg::RegEntityBundle {
 例如三个 uint32 值占 12 字节，地址 stride 为 8 时跨度是 20 字节。`.size_bytes()` 与 `.address_span_bytes()` 不能混用。
 
 回调和 reset 属于整个实体，切片不产生独立回调状态；access group 的成员必须覆盖整个实体。bank 移动后句柄仍有效；`clear()` 或销毁后，受检的 view 访问会报错。已取得的原生指针/引用遵循 C++ 生命周期规则。
-
-旧名称 `TypedReg` 保留为兼容名称；新代码使用 `RegView` 即可。

@@ -367,7 +367,10 @@ struct StaticLayout : reg::Bundle {
         return reg::address_space("STA").map(
             reg::view("V", 0x3000).map(reg::target<&StaticLayout::shapes>()), 0);
     };
-    REG_STATIC_LAYOUT(factory);
+    REG_LAYOUT([](auto layout) {
+        namespace reg = ::reg::compiled;
+        return reg::address_space("STA").map(reg::view("V", 0x3000).map(layout.shapes), 0);
+    });
 };
 
 void table_kinds() {

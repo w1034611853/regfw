@@ -101,4 +101,3 @@ RegDump reg_dump(const R&... r) {
     return dump;
 }
 } // namespace reg
-// namespace reg

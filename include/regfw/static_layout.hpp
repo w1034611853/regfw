@@ -93,7 +93,7 @@ struct StaticTarget {
     constexpr auto at(std::uint32_t index) const {
         auto out = *this;
         if (out.selected == MAX_REG_DIMS)
-            throw "static target selector depth exceeded";
+            throw Error("static target selector depth exceeded", ErrorKind::Configuration);
         out.selectors[out.selected++] = index;
         return out;
     }
@@ -164,7 +164,7 @@ class StaticView {
         detail::StaticRepeatMount<T> repeat{name, spec, {}};
         if (!spec.count || spec.count > UINT32_MAX || !spec.stride_bytes ||
             spec.count > UINT64_MAX / spec.stride_bytes)
-            throw "invalid static repeat";
+            throw Error("invalid static repeat", ErrorKind::Configuration);
         repeat.values.reserve(spec.count);
         for (std::size_t i = 0; i < spec.count; ++i)
             repeat.values.push_back(factory(i));
@@ -191,7 +191,7 @@ class StaticView {
     template <class Tag>
     constexpr auto using_pre_access(PreAccessKey<Tag> key) const {
         if (!options.pre_type.empty())
-            throw "duplicate static pre_access";
+            throw Error("duplicate static pre_access", ErrorKind::Configuration);
         auto out = *this;
         out.options.pre_key = key.id();
         out.options.pre_name = key.name;
@@ -240,7 +240,7 @@ struct StaticScopeFlattener {
 
     static void fit(std::uint64_t offset, std::uint64_t size, std::uint64_t parent) {
         if (!size || offset % 4 || size % 4 || offset > parent || size > parent - offset)
-            throw "static view outside parent/unaligned";
+            throw Error("static view outside parent/unaligned", ErrorKind::Configuration);
     }
     std::uint32_t scope(StaticViewOptions o,
                         std::uint64_t offset,
@@ -252,7 +252,7 @@ struct StaticScopeFlattener {
             o.size,
             parent == STATIC_NONE ? UINT64_MAX & ~std::uint64_t{3} : scopes[parent].size);
         if (o.name.empty() || (!o.resolver_type.empty() && !o.domain))
-            throw "invalid static view name/resolver";
+            throw Error("invalid static view name/resolver", ErrorKind::Configuration, o.location);
         StaticScope s;
         s.name = o.name;
         s.base = offset + (parent == STATIC_NONE ? 0 : scopes[parent].base);
@@ -335,13 +335,13 @@ struct StaticScopeFlattener {
             const auto before = scopes.size();
             flatten(r.values[i], i * r.repeat.stride_bytes, 0, family);
             if (scopes[before].size > r.repeat.stride_bytes)
-                throw "static repeated view exceeds stride";
+                throw Error("static repeated view exceeds stride", ErrorKind::Configuration);
             if (!i) {
                 first = before;
                 first_size = scopes.size() - before;
             } else {
                 if (scopes.size() - before != first_size)
-                    throw "static repeated view geometry differs";
+                    throw Error("static repeated view geometry differs", ErrorKind::Configuration);
                 for (std::size_t k = 0; k < first_size; ++k) {
                     const auto& a = scopes[first + k];
                     const auto& b = scopes[before + k];
@@ -353,7 +353,8 @@ struct StaticScopeFlattener {
                         a.policy.allow_write != b.policy.allow_write ||
                         a.policy.denied_read != b.policy.denied_read ||
                         a.policy.denied_write != b.policy.denied_write)
-                        throw "static repeated view declarations differ";
+                        throw Error("static repeated view declarations differ",
+                                    ErrorKind::Configuration);
                 }
             }
         }
@@ -369,7 +370,7 @@ struct StaticScopeFlattener {
             std::derived_from<B, Bundle>,
             "static target must name an entity bundle; put register slices in a separate entity");
         if (root_type != callback_type_name<typename P::Root>())
-            throw "static target belongs to a different root type";
+            throw Error("static target belongs to a different root type", ErrorKind::Configuration);
         unsigned selected = 0;
         (
             [&] {
@@ -377,13 +378,14 @@ struct StaticScopeFlattener {
                 if constexpr (StaticRepeatType<V>::count) {
                     if (selected >= t.selected ||
                         t.selectors[selected] >= StaticRepeatType<V>::count)
-                        throw "static target repeat selector out of range";
+                        throw Error("static target repeat selector out of range",
+                                    ErrorKind::Configuration);
                     ++selected;
                 }
             }(),
             ...);
         if (selected != t.selected)
-            throw "unused static target selector";
+            throw Error("unused static target selector", ErrorKind::Configuration);
         const auto id = scope({static_member_name<static_last_member<M...>()>(),
                                scopes[parent].size - offset,
                                {},
@@ -442,19 +444,6 @@ RuntimeFormulaPlan build_formula_layout_runtime(Root* root = nullptr) {
 void install_formula_layout(RegisterMap&, void*, FormulaPlanView);
 } // namespace detail
 } // namespace reg
-
-#define REGFW_DETAIL_LAYOUT_BACKEND(RegBundleType, ...)                                            \
-    static const auto _regfw_plan =                                                                \
-        ::reg::detail::build_formula_layout_runtime<RegBundleType, __VA_ARGS__>(this);             \
-    ::reg::detail::install_formula_layout(_regfw_map, this, _regfw_plan.view())
-#define REG_STATIC_LAYOUT(...)                                                                     \
-    void configure_layout(::reg::RegisterMap& _regfw_map) {                                        \
-        if (this->storage_only_scope() || region().base() != 0 ||                                  \
-            region().size() != _regfw_map.size_bytes())                                            \
-            throw ::reg::Error("REG_STATIC_LAYOUT belongs in the map's root bundle",               \
-                               ::reg::ErrorKind::Configuration);                                   \
-        REGFW_DETAIL_LAYOUT_BACKEND(RegBundleType, __VA_ARGS__);                                   \
-    }
 
 // Same composition vocabulary, selected explicitly within a compiled factory.
 // Dynamic reg::view keeps its original return type and loop-assignment behavior.
@@ -528,10 +517,10 @@ struct SymbolArray {
     }
     constexpr auto operator[](std::size_t i) const {
         if (i >= N)
-            throw "symbolic entity index out of range";
+            throw Error("symbolic entity index out of range", ErrorKind::Configuration);
         auto s = selectors;
         if (s.count == MAX_REG_DIMS)
-            throw "symbolic entity nesting exceeded";
+            throw Error("symbolic entity nesting exceeded", ErrorKind::Configuration);
         s.indices[s.count++] = static_cast<std::uint32_t>(i);
         return SymbolObject<B, Path>(s);
     }
@@ -557,6 +546,18 @@ struct SymbolFactory {
     constexpr auto operator()() const {
         return F{}(SymbolObject<Root, SymbolPath<Root>>{});
     }
+};
+template <class Root>
+struct DeclaredLayoutRoot {
+    LayoutRoot dynamic;
+    void (*install)(RegisterMap&, Root*){};
+    DeclaredLayoutRoot() = default;
+    template <class F>
+    DeclaredLayoutRoot(F&& factory);
+};
+template <class Root>
+struct DeclaredLayoutSpec {
+    DeclaredLayoutRoot<Root> root{};
 };
 template <class Root>
 template <class F>

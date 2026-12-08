@@ -1,5 +1,6 @@
 #pragma once
 #include "../dsl.hpp"
+#include "access_frames.hpp"
 #include <initializer_list>
 
 namespace reg {
@@ -91,7 +92,7 @@ class ViewDescription {
         auto out = *this;
         auto group = std::make_shared<const int>(0);
         for (std::uint64_t i = 0; i < spec.count; ++i) {
-            ViewDescription child = std::invoke(factory, static_cast<std::size_t>(i));
+            ViewDescription child = detail::invoke(factory, static_cast<std::size_t>(i));
             const auto step = i * spec.stride_bytes;
             if (!child.size_ || child.offset_ > size_ - step ||
                 child.size_ > size_ - step - child.offset_)

@@ -1,9 +1,9 @@
 #include "internal/runtime_impl.hpp"
-#include <sstream>
-#include <iomanip>
-#include <unordered_set>
 
 namespace reg::detail {
+void throw_empty_callback() {
+    throw Error("empty callback", ErrorKind::Callback);
+}
 CallbackStorage::CallbackStorage(std::size_t bytes, std::size_t alignment)
     : alignment_(std::max(alignment, alignof(std::max_align_t))) {
     if (bytes <= INLINE_BYTES && alignment <= alignof(std::max_align_t))

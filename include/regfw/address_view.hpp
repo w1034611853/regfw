@@ -71,7 +71,7 @@ class AddressView {
             throw Error("repeated view family outside parent view", ErrorKind::Configuration, at);
         auto family = detail::ViewDescription(std::move(name), at).size(span);
         family = family.sub_windows(repeat, [&](auto i) {
-            return std::invoke(factory, i).window_;
+            return detail::invoke(factory, i).window_;
         });
         return append(std::move(family), offset, priority);
     }
@@ -180,7 +180,7 @@ class AddressSpace {
                           .size(repeat.count * repeat.stride_bytes);
         family.priority_ = priority;
         family = family.sub_windows(repeat, [&](auto i) {
-            return std::invoke(factory, i).window_;
+            return detail::invoke(factory, i).window_;
         });
         auto out = *this;
         out.root_.children_.push_back(std::move(family));
@@ -192,4 +192,17 @@ inline AddressSpace address_space(std::string name,
                                   std::source_location at = std::source_location::current()) {
     return AddressSpace(std::move(name), at);
 }
+
+struct LayoutRoot {
+    std::optional<AddressSpace> value;
+    LayoutRoot() = default;
+    template <class F>
+        requires std::invocable<F&> && std::convertible_to<std::invoke_result_t<F&>, AddressSpace>
+    LayoutRoot(F&& factory) : value(detail::invoke(factory)) {
+    }
+};
+struct LayoutSpec {
+    LayoutRoot root{};
+};
+void apply_layout(RegisterMap& map, const LayoutSpec& spec);
 } // namespace reg

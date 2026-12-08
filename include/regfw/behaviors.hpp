@@ -64,11 +64,11 @@ constexpr auto mixed(R... r) {
     return out;
 }
 struct FieldBehavior {
-    std::function<RegData(RegData, RegData, RegData)> write;
-    std::function<RegData(RegData&, RegData)> read;
+    detail::Fn<RegData(RegData, RegData, RegData)> write;
+    detail::Fn<RegData(RegData&, RegData)> read;
 };
-using WriteBehavior = std::function<RegData(RegData, RegData, RegData)>;
-using ReadBehavior = std::function<RegData(RegData&, RegData)>;
+using WriteBehavior = detail::Fn<RegData(RegData, RegData, RegData)>;
+using ReadBehavior = detail::Fn<RegData(RegData&, RegData)>;
 namespace detail {
 FieldBehavior make_behavior(Access a);
 }
@@ -84,31 +84,7 @@ FieldBehavior make_behavior(const MixedAccess<N>& a) {
 
 namespace detail {
 FieldBehavior make_behavior(FieldBehavior a);
-}
-
-namespace behaviors {
-FieldBehavior rw();
-FieldBehavior ro();
-FieldBehavior wc();
-FieldBehavior w1c();
-FieldBehavior w1s();
-FieldBehavior w0c();
-FieldBehavior w0s();
-FieldBehavior rc();
-FieldBehavior write_only();
-FieldBehavior normal_read();
-FieldBehavior cnt_cyc();
-FieldBehavior w1_pulse();
-FieldBehavior rwsc();
-FieldBehavior rwsc_immediate();
-FieldBehavior int_wc();
-struct Rule {
-    RegData mask;
-    FieldBehavior behavior;
-};
-FieldBehavior mixed(std::vector<Rule> rules);
-} // namespace behaviors
-// namespace behaviors
+} // namespace detail
 template <std::size_t R>
 struct Dimensions {
     std::array<std::size_t, R> values;
@@ -127,8 +103,8 @@ constexpr auto strides(T... n) {
     return Strides<sizeof...(T)>{{static_cast<std::uint64_t>(n)...}};
 }
 struct WideFieldBehavior {
-    std::function<WideRegData(WideRegData, WideRegData, WideRegData)> write;
-    std::function<WideRegData(WideRegData&, WideRegData)> read;
+    detail::Fn<WideRegData(WideRegData, WideRegData, WideRegData)> write;
+    detail::Fn<WideRegData(WideRegData&, WideRegData)> read;
 };
 struct WideAccessRule {
     WideRegData mask;
@@ -465,72 +441,4 @@ RegisterConfig register_config(const RegisterSpec<R, B, A, W>& s) {
     return out;
 }
 } // namespace detail
-struct PhysicalRegisterAddress {
-    std::uint64_t base_offset{};
-    unsigned rank{1};
-    std::array<std::size_t, MAX_REG_DIMS> dimensions{};
-    std::array<std::uint64_t, MAX_REG_DIMS> stride_bytes{};
-    template <std::size_t R, class B, bool A, bool W>
-    constexpr explicit PhysicalRegisterAddress(const RegisterSpec<R, B, A, W>& s)
-        : base_offset(s.offset), rank(R) {
-        for (std::size_t i = 0; i < R; ++i) {
-            dimensions[i] = s.dimensions[i];
-            stride_bytes[i] = s.stride_bytes[i];
-        }
-    }
-    constexpr std::uint64_t offset_at(std::span<const std::size_t> indices) const {
-        if (indices.size() != rank)
-            throw std::out_of_range("physical address rank mismatch");
-        auto out = base_offset;
-        for (std::size_t i = 0; i < rank; ++i) {
-            if (indices[i] >= dimensions[i])
-                throw std::out_of_range("physical address index");
-            if (indices[i] && stride_bytes[i] > (UINT64_MAX - out) / indices[i])
-                throw std::overflow_error("physical address overflow");
-            out += indices[i] * stride_bytes[i];
-        }
-        return out;
-    }
-    template <class... I>
-    constexpr auto offset(I... i) const {
-        std::array<std::size_t, sizeof...(I)> a{static_cast<std::size_t>(i)...};
-        return offset_at(a);
-    }
-};
-struct PhysicalAddressWindow {
-    std::uint64_t base{}, size{};
-    template <class... I>
-    constexpr auto addr(const PhysicalRegisterAddress& reg, I... i) const {
-        auto offset = [&]() {
-            if constexpr (sizeof...(I) == 0)
-                return reg.offset(0);
-            else
-                return reg.offset(i...);
-        }();
-        if (offset >= size || base > UINT64_MAX - offset)
-            throw std::out_of_range("physical window address");
-        return base + offset;
-    }
-    constexpr auto child(std::uint64_t offset, std::uint64_t n) const {
-        if (offset > size || n > size - offset || base > UINT64_MAX - offset)
-            throw std::out_of_range("physical child window");
-        return PhysicalAddressWindow{base + offset, n};
-    }
-    constexpr auto child(PhysicalAddressWindow w) const {
-        return child(w.base, w.size);
-    }
-};
-struct PhysicalRepeatAddressWindow {
-    std::uint64_t base{}, count{}, stride{}, size{};
-    constexpr auto instance(std::size_t n) const {
-        if (n >= count || (n && stride > (UINT64_MAX - base) / n))
-            throw std::out_of_range("physical instance");
-        return PhysicalAddressWindow{base + n * stride, size};
-    }
-    template <class... I>
-    constexpr auto addr(std::size_t n, const PhysicalRegisterAddress& r, I... i) const {
-        return instance(n).addr(r, i...);
-    }
-};
 } // namespace reg
-// namespace reg

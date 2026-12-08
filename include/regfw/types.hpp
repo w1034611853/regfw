@@ -1,7 +1,7 @@
 #pragma once
 #include "value.hpp"
+#include "detail/callable.hpp"
 #include <exception>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <source_location>
@@ -204,7 +204,7 @@ rethrow_located(std::string message, std::source_location loc = std::source_loca
 template <class F>
 decltype(auto) located(F&& call, std::source_location loc = std::source_location::current()) {
     try {
-        return std::invoke(std::forward<F>(call));
+        return detail::invoke(std::forward<F>(call));
     } catch (const Error&) {
         throw;
     } catch (const std::exception& e) {
@@ -217,7 +217,7 @@ template <class F>
 decltype(auto)
 context(std::string message, F&& call, std::source_location loc = std::source_location::current()) {
     try {
-        return std::invoke(std::forward<F>(call));
+        return detail::invoke(std::forward<F>(call));
     } catch (...) {
         throw Error(std::move(message), ErrorKind::Callback, loc, std::current_exception());
     }

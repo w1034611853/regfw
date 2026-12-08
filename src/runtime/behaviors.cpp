@@ -1,7 +1,4 @@
 #include "internal/runtime_impl.hpp"
-#include <sstream>
-#include <iomanip>
-#include <unordered_set>
 
 namespace reg::detail {
 FieldBehavior make_behavior(reg::Access a) {
@@ -96,81 +93,6 @@ WideFieldBehavior make_wide_mixed_behavior(std::span<const WideAccessRule> input
             }};
 }
 } // namespace reg::detail
-namespace reg::behaviors {
-FieldBehavior rw() {
-    return detail::make_behavior(reg::rw);
-}
-FieldBehavior ro() {
-    return detail::make_behavior(reg::ro);
-}
-FieldBehavior wc() {
-    return detail::make_behavior(reg::wc);
-}
-FieldBehavior w1c() {
-    return detail::make_behavior(reg::w1c);
-}
-FieldBehavior w1s() {
-    return detail::make_behavior(reg::w1s);
-}
-FieldBehavior w0c() {
-    return detail::make_behavior(reg::w0c);
-}
-FieldBehavior w0s() {
-    return detail::make_behavior(reg::w0s);
-}
-FieldBehavior rc() {
-    return detail::make_behavior(reg::rc);
-}
-FieldBehavior write_only() {
-    return detail::make_behavior(reg::write_only);
-}
-FieldBehavior normal_read() {
-    return rw();
-}
-FieldBehavior cnt_cyc() {
-    return ro();
-}
-FieldBehavior w1_pulse() {
-    return detail::make_behavior(reg::w1_pulse);
-}
-FieldBehavior rwsc() {
-    return rw();
-}
-FieldBehavior rwsc_immediate() {
-    return detail::make_behavior(reg::rwsc_immediate);
-}
-FieldBehavior int_wc() {
-    return w1c();
-}
-FieldBehavior mixed(std::vector<Rule> rules) {
-    RegData covered = 0;
-    for (const auto& r : rules) {
-        if (covered & r.mask)
-            throw Error("overlapping mixed masks", ErrorKind::Configuration);
-        covered |= r.mask;
-    }
-    auto p = std::make_shared<const std::vector<Rule>>(std::move(rules));
-    return {[p](RegData c, RegData v, RegData m) {
-                RegData out = c;
-                for (const auto& r : *p) {
-                    auto mask = m & r.mask;
-                    if (mask)
-                        out = (out & ~mask) | (r.behavior.write(c, v, mask) & mask);
-                }
-                return out;
-            },
-            [p](RegData& s, RegData m) {
-                RegData out = 0, covered_mask = 0;
-                for (const auto& r : *p) {
-                    auto mask = m & r.mask;
-                    if (mask)
-                        out |= r.behavior.read(s, mask) & mask;
-                    covered_mask |= r.mask;
-                }
-                return out | (s & m & ~covered_mask);
-            }};
-}
-} // namespace reg::behaviors
 
 namespace reg::detail {
 RegisterMetadata node_metadata(const EntityState& n) {

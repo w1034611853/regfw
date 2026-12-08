@@ -27,7 +27,7 @@ REG_LAYOUT([](auto layout) {
 - 构造器写 `layout.view(...)` 和 `layout.address_space(...)`。若保留 `reg::view(...)` 的拼写，在该 lambda 内添加 `namespace reg = ::reg::compiled;`。这个别名只作用于该函数块，不改项目其他代码。
 - 不要求 `REG_SCHEMA`、`target<&Type::member>()`、`static_view` 或第二个根布局宏。0.27 的这些显式接口仍支持。
 - REG 定义、实体创建、reset scope、命名 pre_access / resolver 和业务回调不变；on_read/on_write 可继续捕获实际设备 this。
-- 同一 map 只能有一套根布局，不同时声明 REG_LAYOUT 和 REG_STATIC_LAYOUT。
+- 同一 map 只能有一套 `REG_LAYOUT`。
 
 这是显式选择静态入口，不会把捕获 this 的旧 lambda 悄悄称为编译期执行。若在符号工厂里误用原运行期 reg::view，编译失败；不会静默回退到启动时建表。
 
@@ -46,6 +46,6 @@ REG / 切片时，可使用动态 `REG_LAYOUT([&] {...})`。resolver 与回调�
 静态组合的返回类型随子节点变化，采用链式 `map` / `map_repeat`。符号 `view` /
 `address_space` 与实体成员重名时，使用 `namespace reg = ::reg::compiled;`。
 
-现有显式布局使用 `REG_STATIC_LAYOUT`、`reg::static_view` 和 `reg::target<&Root::member>()`。
+显式 `reg::static_view` 与 `reg::target<&Root::member>()` 组合语法仍可在 `REG_LAYOUT([](auto) { ... })` 中使用。
 `REG_SCHEMA` 可显式列出成员；安装时检查列表完整性。新声明由 REG 宏自动收集成员。
 见[实现与验证](FormulaBackend.md)和[分离翻译单元示例](LayoutCompilation.md)。

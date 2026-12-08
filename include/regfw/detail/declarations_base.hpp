@@ -1,8 +1,8 @@
 #pragma once
-// Declaration machinery without the compiled layout compiler. Included by
+// Declaration machinery without the layout/address-view compilers. Included by
 // declarations.hpp (full compatibility entry) and bundle.hpp (light public
 // entry); do not include this directly.
-#include "../address_view.hpp"
+#include "../dsl.hpp"
 #include <initializer_list>
 
 // Flipped to 1 by static_layout.hpp. REG_LAYOUT and REG_LAYOUT_IMPL need the
@@ -61,8 +61,8 @@ class IndexMapping {
     const void* source_{};
     const void* output_{};
     std::string_view output_name_;
-    std::function<bool(const RegAccessInfo&)> condition_;
-    std::function<detail::CheckedIndex(const RegAccessInfo&, RegData)> resolver_;
+    detail::Fn<bool(const RegAccessInfo&)> condition_;
+    detail::Fn<detail::CheckedIndex(const RegAccessInfo&, RegData)> resolver_;
     const void* resolver_key_{};
     std::string_view resolver_name_;
     const void* fallback_{};
@@ -119,14 +119,16 @@ class IndexMappingBuilder {
                                              RegData logical) mutable -> detail::CheckedIndex {
             auto v = detail::value_from_data<typename Source::Value>(logical);
             if constexpr (std::is_invocable_v<F&, const RegAccessInfo&>)
-                return detail::checked_access_result<typename Output::Value>(std::invoke(f, info));
+                return detail::checked_access_result<typename Output::Value>(
+                    detail::invoke(f, info));
             else if constexpr (std::is_invocable_v<F&, std::uint32_t, decltype(v)>) {
                 if (!info.resolved_identity)
                     return detail::CheckedIndex::failure(detail::missing_resolved_identity);
                 return detail::checked_access_result<typename Output::Value>(
-                    std::invoke(f, *info.resolved_identity, v));
+                    detail::invoke(f, *info.resolved_identity, v));
             } else
-                return detail::checked_access_result<typename Output::Value>(std::invoke(f, v));
+                return detail::checked_access_result<typename Output::Value>(
+                    detail::invoke(f, v));
         };
         return *this;
     }
@@ -159,31 +161,11 @@ struct DeclaredAccessGroup {};
 DeclaredAccessGroup declare_access_group(std::string_view name, const AccessGroupSpec& spec);
 } // namespace detail
 
-struct LayoutRoot {
-    std::optional<AddressSpace> value;
-    LayoutRoot() = default;
-    template <class F>
-        requires std::invocable<F&> && std::convertible_to<std::invoke_result_t<F&>, AddressSpace>
-    LayoutRoot(F&& factory) : value(std::invoke(factory)) {
-    }
-};
-struct LayoutSpec {
-    LayoutRoot root{};
-};
-void apply_layout(RegisterMap& map, const LayoutSpec& spec);
 namespace detail {
 template <class Root>
-struct DeclaredLayoutRoot {
-    LayoutRoot dynamic;
-    void (*install)(RegisterMap&, Root*){};
-    DeclaredLayoutRoot() = default;
-    template <class F>
-    DeclaredLayoutRoot(F&& factory);
-};
+struct DeclaredLayoutRoot;
 template <class Root>
-struct DeclaredLayoutSpec {
-    DeclaredLayoutRoot<Root> root{};
-};
+struct DeclaredLayoutSpec;
 template <class Root>
 void apply_declared_layout(RegisterMap&, Root*, const DeclaredLayoutSpec<Root>&);
 } // namespace detail

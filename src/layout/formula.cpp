@@ -302,8 +302,7 @@ void FormulaDecoder::install_dynamic(RegisterMap* map,
             }
         }
     }
-    // A reserve is terminal. Preserve the word backend's diagnostic for the
-    // register bytes it actually shadows (one warning per shadowed node).
+    // A reserve is terminal (one warning per shadowed node).
     if (warnings) {
         std::set<std::pair<EntityState*, std::uint32_t>> seen;
         for_each_reserved_occupied(reserves_, mounts_, arrays_, [&](const auto& r, const auto& m) {
@@ -324,9 +323,11 @@ void FormulaDecoder::install_dynamic(RegisterMap* map,
 // build_formula_plan: non-template geometry & binding plan from EntityStates.
 // ---------------------------------------------------------------------------
 namespace {
-std::uint32_t build_array_spec(const EntityState& node,
-                               std::vector<FormulaArraySpec>& arrays,
-                               std::vector<std::vector<ElementRecord>>& sparse_tables) {
+} // namespace
+
+FormulaArraySpec make_formula_array_spec(const EntityState& node,
+                                         std::vector<std::vector<ElementRecord>>& sparse_tables,
+                                         std::uint32_t max_table_elements) {
     const auto occupied = std::max((node.value_size + 3u) & ~3u, 4u);
     const auto rank = node.dims.size();
     const auto count = static_cast<std::uint32_t>(node.element_count());
@@ -401,9 +402,10 @@ std::uint32_t build_array_spec(const EntityState& node,
         spec.kind = FormulaDecodeKind::Monotone;
         spec.span = mspan;
     } else {
-        if (count > 16384)
+        if (count > max_table_elements)
             throw Error("formula layout: UnsupportedGeometry (non-monotone register shape "
-                        "needs a per-element record table larger than 16384)",
+                        "needs a per-element record table larger than " +
+                            std::to_string(max_table_elements) + ")",
                         ErrorKind::Configuration,
                         node.declaration_location);
         const auto& addrs = node.layout().local_addresses;
@@ -425,7 +427,12 @@ std::uint32_t build_array_spec(const EntityState& node,
         sparse_tables.push_back(std::move(records));
         spec.sparse = sparse_tables.back();
     }
+    return spec;
+}
 
+std::uint32_t intern_formula_array_spec(FormulaArraySpec spec,
+                                        std::vector<FormulaArraySpec>& arrays,
+                                        std::vector<std::vector<ElementRecord>>& sparse_tables) {
     for (std::uint32_t i = 0; i < arrays.size(); ++i) {
         const auto& o = arrays[i];
         if (o.count == spec.count && o.occupied == spec.occupied && o.monotone == spec.monotone &&
@@ -447,20 +454,18 @@ std::uint32_t build_array_spec(const EntityState& node,
     arrays.push_back(spec);
     return static_cast<std::uint32_t>(arrays.size() - 1);
 }
-} // namespace
 
 RuntimeFormulaPlan RuntimeFormulaPlan::build(std::vector<StaticScope> scopes, void* root) {
     RuntimeFormulaPlan out;
     out.scopes = std::move(scopes);
-    std::vector<std::uint32_t> identities_for(out.scopes.size(), STATIC_NONE);
     for (std::uint32_t id = 0; id < out.scopes.size(); ++id) {
-        const auto& s = out.scopes[id];
+        auto& s = out.scopes[id];
         if (s.parent != STATIC_NONE)
-            identities_for[id] = identities_for[s.parent];
+            s.identity = out.scopes[s.parent].identity;
         if (!s.domain)
             continue;
-        if (identities_for[id] != STATIC_NONE)
-            throw "nested static identity domains unsupported";
+        if (s.identity != STATIC_NONE)
+            throw Error("nested static identity domains unsupported", ErrorKind::Configuration);
         const auto stride = s.repeat_stride ? s.repeat_stride : s.size;
         const auto base = s.base - s.repeat_index * stride;
         std::uint32_t index = 0;
@@ -480,7 +485,7 @@ RuntimeFormulaPlan RuntimeFormulaPlan::build(std::vector<StaticScope> scopes, vo
                                       s.resolver_key,
                                       s.resolver_name,
                                       s.resolver_type});
-        identities_for[id] = index;
+        s.identity = index;
     }
 
     std::unordered_map<const EntityState*, std::uint32_t> binding_of;
@@ -495,22 +500,23 @@ RuntimeFormulaPlan RuntimeFormulaPlan::build(std::vector<StaticScope> scopes, vo
                         s.location);
         const auto nodes = Access::entity_nodes(*bundle);
         if (nodes.empty())
-            throw "cannot map an empty static entity group";
+            throw Error("cannot map an empty static entity group", ErrorKind::Configuration);
         s.target_nodes = static_cast<std::uint32_t>(nodes.size());
         const auto bundle_base = bundle->region().base();
-        const auto identity = identities_for[scope_id];
+        const auto identity = s.identity;
         std::uint32_t first_binding = STATIC_NONE;
 
         for (std::uint32_t idx = 0; idx < nodes.size(); ++idx) {
             const auto* n = nodes[idx];
             if (n->dynamic_declaration)
-                throw "REG_DYNAMIC requires dynamic REG_LAYOUT";
+                throw Error("REG_DYNAMIC requires dynamic REG_LAYOUT", ErrorKind::Configuration);
             const auto node_base = n->layout().local_addresses.front();
             if (node_base < bundle_base || node_base - bundle_base > s.size)
-                throw "ArithmeticOverflow: address or count arithmetic overflow";
+                throw Error("ArithmeticOverflow: address or count arithmetic overflow",
+                            ErrorKind::Configuration);
             const auto local_offset = node_base - bundle_base;
             if (local_offset % 4)
-                throw "UnsupportedGeometry";
+                throw Error("UnsupportedGeometry", ErrorKind::Configuration);
 
             auto [it, inserted] =
                 binding_of.emplace(n, static_cast<std::uint32_t>(out.bindings.size()));
@@ -527,16 +533,19 @@ RuntimeFormulaPlan RuntimeFormulaPlan::build(std::vector<StaticScope> scopes, vo
             if (first_binding == STATIC_NONE)
                 first_binding = binding;
 
-            const auto array_idx = build_array_spec(*n, out.arrays, out.sparse_tables);
+            const auto array_idx = intern_formula_array_spec(
+                make_formula_array_spec(*n, out.sparse_tables), out.arrays, out.sparse_tables);
             const auto span = out.arrays[array_idx].span;
             if (span > s.size - local_offset)
-                throw "OutOfBounds: a register element crosses its view";
+                throw Error("OutOfBounds: a register element crosses its view",
+                            ErrorKind::Configuration);
             if (identity != STATIC_NONE) {
                 const auto& family = out.identities[identity];
                 const auto at = (s.base + local_offset - family.base) % family.stride;
                 if (span > family.stride - at)
-                    throw "formula layout: IdentityBoundary (a register element crosses an "
-                          "identity family stride)";
+                    throw Error("formula layout: IdentityBoundary (a register element crosses an "
+                                "identity family stride)",
+                                ErrorKind::Configuration);
             }
             const bool scalar = !n->custom_behavior && n->value_size == 4 &&
                                 n->builtin == reg::Access::Rw && (n->widths.allowed & 4) != 0 &&
@@ -577,47 +586,9 @@ class FormulaInstaller {
                              *names[i.scope],
                              {},
                              plan.scopes[i.scope].location};
-            if (i.resolver_key) {
-                auto& slot = map.access_resolvers_->identities[i.resolver_key];
-                if (!slot) {
-                    slot = std::make_shared<IdentityResolverSlot>();
-                    slot->name = i.resolver_name;
-                }
-                slot->required = true;
-                w.resolver = slot;
-            } else if (!map.has_identity_resolver())
-                map.set_identity_resolver("identity passthrough",
-                                          [](const IdentityResolveRequest& r) {
-                                              return r.request_id;
-                                          });
+            map.bind_identity_window(w, i.resolver_key, i.resolver_name);
             map.identities_.push_back(std::move(w));
         }
-    }
-    // Map every scope to its identity family (same ordering as the layout tree).
-    static std::vector<std::uint32_t> scope_identities(FormulaPlanView plan) {
-        std::vector<std::uint32_t> identities_for(plan.scopes.size(), STATIC_NONE);
-        for (std::uint32_t id = 0; id < plan.scopes.size(); ++id) {
-            const auto& s = plan.scopes[id];
-            if (s.parent != STATIC_NONE)
-                identities_for[id] = identities_for[s.parent];
-            if (!s.domain)
-                continue;
-            if (identities_for[id] != STATIC_NONE)
-                throw Error("nested static identity domains unsupported", ErrorKind::Configuration);
-            const auto stride = s.repeat_stride ? s.repeat_stride : s.size;
-            const auto base = s.base - s.repeat_index * stride;
-            std::uint32_t index = 0;
-            for (; index < plan.identities.size(); ++index) {
-                const auto& v = plan.identities[index];
-                if (v.base == base && v.count == s.repeat_count && v.stride == stride &&
-                    v.size == s.size && v.domain == *s.domain && v.resolver_type == s.resolver_type)
-                    break;
-            }
-            if (index == plan.identities.size())
-                throw Error("static identity family missing", ErrorKind::Configuration);
-            identities_for[id] = index;
-        }
-        return identities_for;
     }
 
   public:
@@ -712,7 +683,7 @@ class FormulaInstaller {
         std::size_t identity_base = 0;
         install_identity_families(map, plan, names, identity_base);
         // Storage identities and names remain those of normal REG entities; only
-        // canonical addresses/names are rewritten, exactly like the word backend.
+        // canonical addresses/names are updated for the mapped views.
         for (std::size_t id = 0; id < plan.bindings.size(); ++id) {
             const auto& b = plan.bindings[id];
             auto& n = *nodes[id];
@@ -738,7 +709,6 @@ class FormulaInstaller {
         auto decoder = std::make_unique<FormulaDecoder>();
         decoder->owner_ = &map;
         decoder->identity_base_ = static_cast<std::uint32_t>(identity_base);
-        const auto identities_for = scope_identities(plan);
         decoder->scopes_.resize(plan.scopes.size());
         std::vector<AliasAccessPolicy> effective(plan.scopes.size());
         std::vector<bool> effective_pre(plan.scopes.size());
@@ -758,7 +728,7 @@ class FormulaInstaller {
             out.route = s.route;
             out.policy = effective[id];
             out.pre_access_chain = effective_pre[id] ? pre[id] : nullptr;
-            out.identity = identities_for[id] == STATIC_NONE ? STATIC_NONE : identities_for[id];
+            out.identity = s.identity;
             out.preserve_identity_view =
                 out.identity != STATIC_NONE &&
                 plan.identities[out.identity].count <= FormulaDecoder::max_redirect_targets;
@@ -786,8 +756,7 @@ class FormulaInstaller {
             const auto& m = plan.mounts[id];
             decoder->mounts_[id] = {m.base, m.end, m.binding, m.scope, m.array};
         }
-        // A reserve is terminal. Preserve the word backend's diagnostic for the
-        // register bytes it actually shadows (one warning per shadowed mount).
+        // A reserve is terminal (one warning per shadowed mount).
         std::set<std::pair<EntityState*, std::uint32_t>> reported_reserve;
         for_each_reserved_occupied(decoder->reserves_,
                                    decoder->mounts_,
@@ -867,3 +836,22 @@ void install_formula_layout(RegisterMap& map, void* root, FormulaPlanView plan) 
     FormulaInstaller::install(map, root, plan);
 }
 } // namespace reg::detail
+namespace reg {
+void RegisterMap::bind_identity_window(detail::IdentityWindow& window,
+                                       const void* key,
+                                       std::string_view name) {
+    if (key) {
+        auto& slot = access_resolvers_->identities[key];
+        if (!slot) {
+            slot = std::make_shared<detail::IdentityResolverSlot>();
+            slot->name = name;
+        }
+        slot->required = true;
+        window.resolver = slot;
+    } else if (!has_identity_resolver()) {
+        set_identity_resolver("identity passthrough", [](const IdentityResolveRequest& r) {
+            return r.request_id;
+        });
+    }
+}
+} // namespace reg

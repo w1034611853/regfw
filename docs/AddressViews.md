@@ -4,7 +4,7 @@
 
 实体只拥有值、回调、事务及复位/快照配置。AddressView 只拥有局部布局描述；一个 View 可组合多个实体和其他 View，也可挂到多个基地址。AddressSpace 将 View 挂载到 64 位地址入口。设备不需要手工展开多层 sub_windows。
 
-旧 `RegView<T>` 仍是某个 REG 实体的类型化句柄；新的 `AddressView` 是一块可组合地址布局，两者职责不同。`REG_VIEW` 旧宏没有改变含义，也不是新 AddressView 的声明方式。
+旧 `RegView<T>` 仍是某个 REG 实体的类型化句柄；新的 `AddressView` 是一块可组合地址布局，两者职责不同。
 
 ## 精确 API
 

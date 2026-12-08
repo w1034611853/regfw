@@ -22,14 +22,6 @@ struct BadRegisters : reg::Bundle {
     REG(FIRST, std::uint64_t, reg::at(0x10));
     REG(SECOND, std::uint32_t, reg::at(0x14));
 };
-struct Empty : reg::Bundle {
-    REG_BUNDLE(Empty);
-};
-struct BadApertures : reg::Bundle {
-    REG_BUNDLE(BadApertures);
-    REG_APERTURE(FIRST, Empty, reg::aperture().at(0x10).size_bytes(0x40));
-    REG_APERTURE(SECOND, Empty, reg::aperture().at(0x40).size_bytes(0x40));
-};
 template <class F>
 void conflict(F action, std::string_view first, std::string_view second) {
     bool caught = false;
@@ -54,12 +46,6 @@ void declaration_errors() {
     conflict(
         [] {
             reg::RegisterBank<BadRegisters> bank(reg::space(0x100).name("ROOT"));
-        },
-        "FIRST",
-        "SECOND");
-    conflict(
-        [] {
-            reg::RegisterBank<BadApertures> bank(reg::space(0x100).name("ROOT"));
         },
         "FIRST",
         "SECOND");
@@ -115,15 +101,14 @@ void read_only_and_truncation(HLogLogger* logger) {
         ++callbacks;
     });
     reg::Groups groups;
-    groups.group("RO_INDEX")
-        .members(ro)
-        .coordinate(Logical, reg::index<0>)
-        .derive(Physical)
-        .from(Logical)
-        .using_resolver([&](std::uint32_t n) {
-            ++index_calls;
-            return n;
-        });
+    groups.group("RO_INDEX",
+                 reg::AccessGroupSpec{.members = {ro},
+                                      .coordinates = {{Logical, 0}},
+                                      .derive = {reg::map_index(Logical, Physical)
+                                                     .using_resolver([&](std::uint32_t n) {
+                                                         ++index_calls;
+                                                         return n;
+                                                     })}});
     groups.install();
     map.set_pre_access([&](const auto&) {
         ++pre_calls;
@@ -208,22 +193,21 @@ struct RedirectLayout : reg::Bundle {
 };
 void lint_and_explain() {
     reg::RegisterMap map(0x400, "EXPLAIN");
-    auto regs = reg::build<LintRegs>(
-        reg::RegScope(map, 0, 0x400, "REGS", {}, {}, {}, 1, 0, 0, false, true));
+    auto regs =
+        reg::build<LintRegs>(reg::RegScope(map, 0, 0x400, "REGS", {}, {}, {}, 1, 0, 0, true));
     auto& item = regs.ITEM;
     unsigned calls = 0;
     reg::Groups groups;
-    groups.group("POOL")
-        .members(item)
-        .coordinate(Logical, reg::index<0>)
-        .derive(Physical)
-        .from(Logical)
-        .when(reg::identity_domain(7))
-        .using_resolver([&](std::uint32_t n) {
-            ++calls;
-            return n;
-        })
-        .otherwise(reg::passthrough(Logical));
+    groups.group("POOL",
+                 reg::AccessGroupSpec{.members = {item},
+                                      .coordinates = {{Logical, 0}},
+                                      .derive = {reg::map_index(Logical, Physical)
+                                                     .when(reg::identity_domain(7))
+                                                     .using_resolver([&](std::uint32_t n) {
+                                                         ++calls;
+                                                         return n;
+                                                     })
+                                                     .otherwise(reg::passthrough(Logical))}});
     groups.install();
     auto warning = map.layout_warnings();
     CHECK(warning.size() == 1 && warning[0].code == "REGFW_MISSING_IDENTITY_DOMAIN");

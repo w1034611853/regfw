@@ -61,7 +61,7 @@ struct LayoutScope {
 struct WideNodeData {
     WideRegData wide_writable_mask{~WideRegData{}}, wide_reset_value{};
     WideFieldBehavior wide_behavior;
-    using WideReadFn = std::function<WideRegData(WideRegData, const RegAccessInfo&)>;
+    using WideReadFn = WideReadSource;
     using WideWriteFn = EventCallback;
     std::shared_ptr<const WideWriteFn> wide_read_complete_callback;
     std::shared_ptr<const WideReadFn> wide_read_callback;
@@ -89,7 +89,7 @@ struct SingleIndexPlan : MappedIndexSite {
 struct EntityState {
     using ReadFn = ScalarReadSource;
     using WriteFn = EventCallback;
-    using DeriveFn = std::function<AccessFailure(RegAccessInfo&)>;
+    using DeriveFn = Fn<AccessFailure(RegAccessInfo&)>;
     // Keep mutable MMIO state together. Diagnostic and snapshot metadata
     // below are not needed by the native scalar execution plan.
     std::shared_ptr<const ReadFn> read_callback;
@@ -276,7 +276,7 @@ struct EntityState {
 };
 RegisterMetadata node_metadata(const EntityState& node);
 struct IdentityResolverSlot {
-    using Function = std::function<CheckedIndex(const IdentityResolveRequest&)>;
+    using Function = Fn<CheckedIndex(const IdentityResolveRequest&)>;
     std::string name;
     std::shared_ptr<const Function> callback;
     CallbackDescription description;
@@ -314,3 +314,39 @@ struct IdentityWindow {
     std::source_location location{};
 };
 } // namespace reg::detail
+namespace reg {
+struct Groups::Plan {
+    struct Coordinate {
+        const void* id;
+        std::string_view name;
+        unsigned dimension;
+        RegData (*convert)(std::uint32_t);
+        bool identity{};
+    };
+    struct Derivation {
+        const void* output{};
+        std::string_view output_name;
+        const void* source{};
+        std::string_view source_name;
+        detail::Fn<bool(const RegAccessInfo&)> condition;
+        detail::Fn<detail::CheckedIndex(const RegAccessInfo&, RegData)> resolver;
+        std::shared_ptr<detail::AccessResolverSlot> resolver_slot;
+        detail::Fn<void(RegisterMap&)> bind;
+        const void* fallback{};
+        bool metadata_only{};
+        std::optional<std::uint32_t> condition_domain;
+        detail::CallbackDescription condition_description, resolver_description;
+        const void* resolver_key{};
+        std::string_view resolver_name;
+    };
+    struct Member {
+        detail::EntityState* node;
+        std::weak_ptr<void> lifetime;
+    };
+    std::string name;
+    std::vector<Member> members;
+    std::vector<Coordinate> coordinates;
+    std::vector<std::shared_ptr<Derivation>> derivations;
+    detail::AccessFailure run(RegAccessInfo& info) const;
+};
+} // namespace reg

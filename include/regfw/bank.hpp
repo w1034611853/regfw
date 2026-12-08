@@ -47,25 +47,6 @@ inline RegisterSpaceSpec space(std::uint64_t size = UINT64_MAX & ~std::uint64_t{
     return out;
 }
 
-// Initialization entry: infer Bundle from existing unique_ptr members.
-// Publish both pointers only after construction and optional finalization succeed.
-template <class B>
-void init_bank(std::unique_ptr<RegisterMap>& map,
-               std::unique_ptr<B>& regs,
-               RegisterSpaceSpec spec) {
-
-    if (map || regs)
-        throw Error("init_bank requires empty map and register pointers", ErrorKind::Configuration);
-    auto next_map =
-        std::make_unique<RegisterMap>(spec.size_bytes, spec.map_name, std::move(spec.log));
-    auto next_regs = std::make_unique<B>(build<B>(reg::scope(
-        *next_map, 0, spec.size_bytes, spec.root_name.value_or(spec.map_name), spec.scope)));
-    if (spec.finalize_on_build)
-        next_map->finalize();
-    map = std::move(next_map);
-    regs = std::move(next_regs);
-}
-
 // One owner for map + typed bundle. The heap state never moves, so handles,
 // captured register views, and existing C MMIO bridge views remain stable when
 // the owning bank is moved. Bundle destruction always precedes map destruction.

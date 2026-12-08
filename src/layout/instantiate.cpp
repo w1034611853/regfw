@@ -56,9 +56,6 @@ void Groups::install_index(detail::EntityState* node, detail::StaticIndexRule ru
                                  },
                                  std::move(descriptions)});
 }
-void Groups::GroupBuilder::add_member(detail::EntityState* node) {
-    plan_->members.push_back({node, node->owner->lifetime()});
-}
 detail::AccessFailure Groups::Plan::run(RegAccessInfo& info) const {
     for (const auto& c : coordinates) {
         auto v = info.request_index.dimension(c.dimension);
@@ -303,9 +300,6 @@ detail::EntityState* RegScope::reg_node(std::string_view name,
                                         const detail::StorageType& type,
                                         const void* token,
                                         bool dynamic) {
-    if (view_only_)
-        throw Error("RegViewBundle cannot create RegEntity storage: " + std::string(name),
-                    ErrorKind::Configuration);
     auto addresses = prepare_reg(name, spec, type.bits);
     auto* node = map->create_node(base() + spec.offset,
                                   detail::join_name(region_.name(), name),
@@ -348,12 +342,10 @@ RegScope::RegScope(RegisterMap& m,
                    std::uint64_t repeat_count,
                    std::uint64_t repeat_stride,
                    std::uint64_t repeat_index,
-                   bool view_only,
                    bool storage_only)
     : map(&m), region_(base, size, std::move(name)), instance(inst), default_reset_scope(rs),
       reset_set(std::make_shared<detail::ResetSet>()),
-      claims(std::make_shared<detail::ClaimMap>()), view_only_(view_only),
-      storage_only_(storage_only) {
+      claims(std::make_shared<detail::ClaimMap>()), storage_only_(storage_only) {
     if (m.is_finalized() || !size || base % 4 || size % 4 || base > m.size_bytes() ||
         size > m.size_bytes() - base)
         throw Error("invalid scope", ErrorKind::Configuration);

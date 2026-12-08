@@ -65,7 +65,6 @@
 | `RegEntityBundle` | 存储实体组的声明容器 | 自动分配总线地址的容器 |
 | `Bundle` | 推荐根布局类型 | 自动等同于 PF 或 VF |
 | `AddressView` / `AddressSpace` | 局部布局与总线入口；复制布局不复制实体 | 存储拥有者 |
-| `TypedReg` | `RegView` 的兼容别名 | 新增的一套运行时类型 |
 
 推荐初始化顺序：构建 bank → 绑定 identity/index resolver → 绑定回调 → `bank.finish()` → 对外提供 MMIO。
 
@@ -101,9 +100,6 @@ struct Layout : reg::Bundle {
             .map(reg::view("CORE", 0x100).map(core), 0x100);
     });
 };
-static_assert(CoreRegs::COUNTERS_address.offset(2) == 0x28);
-static_assert(reg::PhysicalAddressWindow{0x100,0x100}
-    .addr(CoreRegs::COUNTERS_address,2) == 0x128);
 int main() {
     reg::RegisterBank<Layout> bank(reg::space(0x1000).name("DEVICE"));
     unsigned writes = 0;
@@ -1198,17 +1194,10 @@ C bridge 不提供锁、发起 vCPU ID、设备时钟、DMA、IRQ 或事务调�
 
 新设备用 `AddressView` / `AddressSpace` 组织地址。升级旧映射时参考[迁移说明](Migration.md)。
 
-`RegScope` 用于低级实体构建。保留两个既有所有权成员时，可用
-`reg::init_bank(unique_ptr<RegisterMap>&, unique_ptr<Root>&, spec)`，初始两个指针都为空。
+`RegScope` 用于低级实体构建；普通设备统一使用 `reg::RegisterBank<Root>` 与 `reg::make_bank<Root>`。
 
 `map.create_reg<T>(address, name, spec)` 的 `address` 是直接 map 地址，属性 spec 使用
 `reg::at(0)`。声明完全部寄存器并完成注册后调用 `map.finalize()` 安装默认根 View。
-
-### 静态地址描述符
-
-REG 宏同时生成 `NAME_spec` 和 `NAME_address`。例如 §3 中的 `CoreRegs::COUNTERS_address.offset(2)` 为 0x28，是**实体组内偏移**；加映射窗口基址 0x100 后才是 0x128。标量描述符可用 `CoreRegs::CONTROL_address.offset(0)`。它们不执行动态 identity/index 解析，也不是该实体所有入口的唯一地址。
-
-`reg::PhysicalAddressWindow{base,size}.addr(descriptor,indices...)` 组合静态窗口与寄存器偏移；`reg::PhysicalRepeatAddressWindow{base,count,stride,size}.instance(i)` 取实例窗口，`.addr(i,descriptor,indices...)` 组合重复实例地址。只把它们用于已知静态布局，不用它们替代 MMIO 的实际路由。
 
 ### 文档验证记录
 

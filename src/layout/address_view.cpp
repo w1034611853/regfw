@@ -398,27 +398,8 @@ class ViewCompiler {
         // spans handed to the array specs stay valid.
         std::vector<std::vector<ElementRecord>> record_tables;
         // Rule arrays share one formula per declaration shape (never one per
-        // element, never one per mapped word). Key: full lattice geometry.
-        struct ArrayKey {
-            FormulaDecodeKind kind;
-            std::uint32_t count, occupied, rank;
-            std::array<std::uint64_t, MAX_REG_DIMS> strides;
-            std::array<std::uint32_t, MAX_REG_DIMS> extents;
-            bool operator<(const ArrayKey& o) const {
-                if (kind != o.kind)
-                    return kind < o.kind;
-                if (count != o.count)
-                    return count < o.count;
-                if (occupied != o.occupied)
-                    return occupied < o.occupied;
-                if (rank != o.rank)
-                    return rank < o.rank;
-                if (strides != o.strides)
-                    return strides < o.strides;
-                return extents < o.extents;
-            }
-        };
-        std::map<ArrayKey, std::uint32_t> array_for;
+        // element, never one per mapped word). Shared intern_formula_array_spec
+        // deduplicates both arithmetic and Table shapes across backends.
         std::map<std::tuple<EntityState*, std::uint64_t, std::uint32_t>, std::uint32_t> binding_for;
         auto binding_id =
             [&](EntityState* node, std::uint64_t canonical_base, std::uint32_t index) {
@@ -431,38 +412,6 @@ class ViewCompiler {
                 binding_for.emplace(key, binding);
                 return binding;
             };
-        auto push_array = [&](const FormulaArraySpec& spec) {
-            // Table records are *not* determined by count/width/rank/strides.
-            // In a dynamic View, two independently mapped sequences can have
-            // identical shape metadata but different physical element offsets.
-            // Until the complete offset/linear record sequence is compared,
-            // a Table must have its own FormulaArraySpec and backing records.
-            if (spec.kind == FormulaDecodeKind::Table) {
-                const auto id = static_cast<std::uint32_t>(formula_arrays.size());
-                formula_arrays.push_back(spec);
-                return id;
-            }
-            ArrayKey key{spec.kind, spec.count, spec.occupied, spec.rank, {}, {}};
-            for (std::size_t d = 0; d < spec.rank && d < MAX_REG_DIMS; ++d) {
-                key.strides[d] = spec.strides_decl[d];
-                key.extents[d] = spec.extents_decl[d];
-            }
-            auto it = array_for.find(key);
-            if (it != array_for.end())
-                return it->second;
-            const auto id = static_cast<std::uint32_t>(formula_arrays.size());
-            formula_arrays.push_back(spec);
-            array_for.emplace(key, id);
-            return id;
-        };
-        auto scalar_array = [&](std::uint32_t occupied) {
-            FormulaArraySpec a{};
-            a.count = 1;
-            a.occupied = occupied;
-            a.span = occupied;
-            a.kind = FormulaDecodeKind::Scalar;
-            return push_array(a);
-        };
         // Emit one mount per maximal same-node segment whose mapped offsets
         // form a decodable lattice; a segment that cannot be classified falls
         // back to the shared sorted record table (still one mount, per-shape
@@ -495,104 +444,42 @@ class ViewCompiler {
                 spec.span = occupied;
                 decodable = true;
             } else if (canonical_ok) {
-                // Rank-1 affine: constant stride between consecutive elements.
-                std::uint64_t stride = f.elements[k + 1].offset - f.elements[k].offset;
-                bool affine = stride >= occupied;
-                for (std::size_t m = k + 2; affine && m < j; ++m)
-                    if (f.elements[m].offset - f.elements[m - 1].offset != stride)
-                        affine = false;
-                if (affine) {
-                    spec.rank = 1;
-                    spec.monotone = true;
-                    spec.dense = stride == occupied;
-                    spec.strides_decl[0] = stride;
-                    spec.extents_decl[0] = count;
-                    spec.strides_asc[0] = stride;
-                    spec.extents_asc[0] = count;
-                    spec.multiplier[0] = 1;
-                    if (spec.dense) {
-                        spec.kind = FormulaDecodeKind::Dense;
-                        spec.span = std::uint64_t(count) * occupied;
-                    } else {
-                        spec.kind = FormulaDecodeKind::Monotone;
-                        spec.span = std::uint64_t(count - 1) * stride + occupied;
-                    }
+                const auto& local_addrs = node->layout().local_addresses;
+                bool whole_entity =
+                    count == node->element_count() && f.elements[k].index == 0;
+                for (std::size_t m = 0; whole_entity && m < count; ++m) {
+                    if (f.elements[k + m].index != m ||
+                        f.elements[k + m].offset - f.elements[k].offset !=
+                            local_addrs[m] - local_addrs.front())
+                        whole_entity = false;
+                }
+                if (whole_entity) {
+                    spec = make_formula_array_spec(*node, record_tables, 1u << 20);
                     decodable = true;
                 } else {
-                    // Whole-entity lattice: dims x strides verified element by
-                    // element against the mapped offsets.
-                    std::uint64_t product = 1;
-                    for (auto d : node->dims)
-                        product *= d;
-                    const auto& strides = node->layout().strides;
-                    const auto rank = node->dims.size();
-                    if (count == product && rank >= 1 && rank <= MAX_REG_DIMS &&
-                        strides.size() == rank) {
-                        bool lattice = true;
-                        std::uint64_t expected = 0;
-                        std::array<std::uint32_t, MAX_REG_DIMS> coords{};
-                        for (std::size_t m = k + 1; lattice && m < j; ++m) {
-                            // Element order is declaration-linear: the LAST
-                            // declaration axis is the fastest-varying digit.
-                            for (std::size_t d = rank; d-- > 0;) {
-                                if (++coords[d] < node->dims[d])
-                                    break;
-                                coords[d] = 0;
-                            }
-                            expected = 0;
-                            for (std::size_t d = 0; d < rank; ++d)
-                                expected += std::uint64_t(coords[d]) * strides[d];
-                            if (f.elements[m].offset - f.elements[k].offset != expected)
-                                lattice = false;
+                    // Rank-1 affine slice: constant stride between consecutive elements.
+                    std::uint64_t stride = f.elements[k + 1].offset - f.elements[k].offset;
+                    bool affine = stride >= occupied;
+                    for (std::size_t m = k + 2; affine && m < j; ++m)
+                        if (f.elements[m].offset - f.elements[m - 1].offset != stride)
+                            affine = false;
+                    if (affine) {
+                        spec.rank = 1;
+                        spec.monotone = true;
+                        spec.dense = stride == occupied;
+                        spec.strides_decl[0] = stride;
+                        spec.extents_decl[0] = count;
+                        spec.strides_asc[0] = stride;
+                        spec.extents_asc[0] = count;
+                        spec.multiplier[0] = 1;
+                        if (spec.dense) {
+                            spec.kind = FormulaDecodeKind::Dense;
+                            spec.span = std::uint64_t(count) * occupied;
+                        } else {
+                            spec.kind = FormulaDecodeKind::Monotone;
+                            spec.span = std::uint64_t(count - 1) * stride + occupied;
                         }
-                        if (lattice) {
-                            spec.rank = static_cast<std::uint8_t>(rank);
-                            std::array<std::size_t, MAX_REG_DIMS> order{};
-                            for (std::size_t d = 0; d < rank; ++d)
-                                order[d] = d;
-                            // rank <= MAX_REG_DIMS (<= 8): insertion sort keeps
-                            // GCC's array-bounds analysis honest.
-                            for (std::size_t d = 1; d < rank; ++d)
-                                for (std::size_t q = d;
-                                     q > 0 && strides[order[q]] < strides[order[q - 1]];
-                                     --q)
-                                    std::swap(order[q], order[q - 1]);
-                            // Declaration-order linear index: digit d
-                            // contributes its coordinate times the product of
-                            // the inner (higher-index) declaration extents.
-                            std::array<std::uint64_t, MAX_REG_DIMS> multiplier{};
-                            std::uint64_t carry = 1;
-                            for (std::size_t d = rank; d-- > 0;) {
-                                multiplier[d] = carry;
-                                carry *= node->dims[d];
-                            }
-                            std::uint64_t span = occupied;
-                            spec.monotone = true;
-                            for (std::size_t d = 0; d < rank; ++d) {
-                                const auto axis = order[d];
-                                if (node->dims[axis] == 1)
-                                    continue;
-                                if (strides[axis] < span) {
-                                    spec.monotone = false;
-                                    break;
-                                }
-                                span += std::uint64_t(node->dims[axis] - 1) * strides[axis];
-                            }
-                            for (std::size_t d = 0; d < rank; ++d) {
-                                const auto axis = order[d];
-                                spec.strides_asc[d] = strides[axis];
-                                spec.extents_asc[d] = static_cast<std::uint32_t>(node->dims[axis]);
-                                spec.multiplier[d] = multiplier[axis];
-                                spec.strides_decl[axis] = strides[axis];
-                                spec.extents_decl[axis] =
-                                    static_cast<std::uint32_t>(node->dims[axis]);
-                            }
-                            if (spec.monotone) {
-                                spec.kind = FormulaDecodeKind::Monotone;
-                                spec.span = span;
-                                decodable = true;
-                            }
-                        }
+                        decodable = true;
                     }
                 }
             }
@@ -625,7 +512,7 @@ class ViewCompiler {
                     records.empty() ? std::uint64_t(occupied) : records.back().offset + occupied;
             }
             const auto array =
-                spec.kind == FormulaDecodeKind::Scalar ? scalar_array(occupied) : push_array(spec);
+                intern_formula_array_spec(spec, formula_arrays, record_tables);
             const auto binding = binding_id(node,
                                             c0.addresses[f.elements[k].index],
                                             static_cast<std::uint32_t>(f.elements[k].index));
@@ -683,19 +570,7 @@ class ViewCompiler {
         }
         for (auto& item : identities) {
             const auto& w = *item.declaration;
-            if (w.resolver_key_) {
-                auto& slot = map_.access_resolvers_->identities[w.resolver_key_];
-                if (!slot) {
-                    slot = std::make_shared<IdentityResolverSlot>();
-                    slot->name = w.resolver_name_;
-                }
-                slot->required = true;
-                item.window.resolver = slot;
-            } else if (!map_.has_identity_resolver())
-                map_.set_identity_resolver("identity passthrough",
-                                           [](const IdentityResolveRequest& r) {
-                                               return r.request_id;
-                                           });
+            map_.bind_identity_window(item.window, w.resolver_key_, w.resolver_name_);
             map_.identities_.push_back(std::move(item.window));
         }
         map_.compiled_names_.swap(names);

@@ -21,17 +21,18 @@ struct DeviceRegs : reg::Bundle {
     REG_REPEAT_ENTITY(vf, VfRegs, 8, reg::entity().reset_per_instance(reg::ResetScope::Vf));
     REG_ENTITY(shared, PfShared, reg::entity().reset_scope({reg::ResetScope::Pf}));
 
-    REG_STATIC_LAYOUT([] {
-        auto vf_window = [](auto i) {
-            return reg::static_view("VF_WINDOW", 0x1000)
+    REG_LAYOUT([](auto layout) {
+        namespace reg = ::reg::compiled;
+        auto vf_window = [&](auto i) {
+            return reg::view("VF_WINDOW", 0x1000)
                 .identity(1)
                 .using_resolver(VfRoute)
-                .map(reg::target<&DeviceRegs::vf>().at(i))
-                .map(reg::target<&DeviceRegs::shared>());
+                .map(layout.vf[i])
+                .map(layout.shared);
         };
-        auto device = reg::static_view("DEVICE", 0x8000)
+        auto device = reg::view("DEVICE", 0x8000)
                           .map_repeat("VF", 0, reg::repeat(8).stride(0x1000), vf_window);
-        return reg::static_address_space("POE")
+        return reg::address_space("POE")
             .map(device, 0xff71f0000000ULL)
             .map(device, 0xc100000000ULL);
     });

@@ -2,15 +2,23 @@
 #include <regfw/declarations.hpp>
 
 namespace reg {
+Groups::Groups() = default;
+Groups::~Groups() = default;
+Groups::Groups(Groups&&) noexcept = default;
+Groups& Groups::operator=(Groups&&) noexcept = default;
+
 void Groups::group(std::string name, const AccessGroupSpec& spec) {
-    group(std::move(name));
-    auto& plan = *plans_.back();
+    for (const auto& p : plans_)
+        if (p->name == name)
+            throw Error("duplicate access group name", ErrorKind::Configuration);
+    auto plan = std::make_shared<Plan>();
+    plan->name = std::move(name);
     for (const auto& m : spec.members)
-        plan.members.push_back({m.node_, m.lifetime_});
+        plan->members.push_back({m.node_, m.lifetime_});
     for (const auto& c : spec.coordinates)
-        plan.coordinates.push_back({c.id_, c.name_, c.dimension_, c.convert_, c.identity_});
+        plan->coordinates.push_back({c.id_, c.name_, c.dimension_, c.convert_, c.identity_});
     for (const auto& mapping : spec.derive) {
-        auto d = std::make_shared<Derivation>();
+        auto d = std::make_shared<Plan::Derivation>();
         d->source = mapping.source_;
         d->output = mapping.output_;
         d->output_name = mapping.output_name_;
@@ -31,8 +39,9 @@ void Groups::group(std::string name, const AccessGroupSpec& spec) {
                 ptr->resolver_slot = std::move(slot);
             };
         }
-        plan.derivations.push_back(std::move(d));
+        plan->derivations.push_back(std::move(d));
     }
+    plans_.push_back(std::move(plan));
 }
 detail::DeclaredAccessGroup detail::declare_access_group(std::string_view name,
                                                          const AccessGroupSpec& spec) {

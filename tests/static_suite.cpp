@@ -36,9 +36,9 @@ struct Shared : reg::RegEntityBundle {
 struct Macro : reg::Bundle {
     REG_BUNDLE(Macro);
     REG_ENTITY(regs, Shared);
-    REG_STATIC_LAYOUT([] {
-        return reg::static_address_space("MACRO").map(
-            reg::static_view("REGS", 64).map(reg::target<&Macro::regs>()), 0x1000);
+    REG_LAYOUT([](auto layout) {
+        namespace reg = ::reg::compiled;
+        return reg::address_space("MACRO").map(reg::view("REGS", 64).map(layout.regs), 0x1000);
     });
 };
 struct Indexed : reg::RegEntityBundle {
@@ -50,9 +50,9 @@ struct Indexed : reg::RegEntityBundle {
 struct IndexedRoot : reg::Bundle {
     REG_BUNDLE(IndexedRoot);
     REG_ENTITY(regs, Indexed);
-    REG_STATIC_LAYOUT([] {
-        return reg::static_address_space("INDEXED").map(
-            reg::static_view("REGS", 64).map(reg::target<&IndexedRoot::regs>()), A);
+    REG_LAYOUT([](auto layout) {
+        namespace reg = ::reg::compiled;
+        return reg::address_space("INDEXED").map(reg::view("REGS", 64).map(layout.regs), A);
     });
 };
 std::uint64_t random(std::uint64_t& x) {
@@ -136,9 +136,9 @@ struct Incomplete : reg::RegEntityBundle {
 struct IncompleteRoot : reg::Bundle {
     REG_BUNDLE(IncompleteRoot);
     REG_ENTITY(regs, Incomplete);
-    REG_STATIC_LAYOUT([] {
-        return reg::static_address_space("BAD").map(
-            reg::static_view("REGS", 64).map(reg::target<&IncompleteRoot::regs>()), 0);
+    REG_LAYOUT([](auto layout) {
+        namespace reg = ::reg::compiled;
+        return reg::address_space("BAD").map(reg::view("REGS", 64).map(layout.regs), 0);
     });
 };
 void schema_guard() {
@@ -157,16 +157,18 @@ struct Inner : reg::RegEntityBundle {
 };
 struct Outer : reg::RegEntityBundle {
     REG_BUNDLE(Outer);
-    REG_REPEAT_GROUP(inner, Inner, 2, 0x40, 0x20, 0x20);
+    REG_REPEAT_ENTITY(inner, Inner, 2);
     REG_SCHEMA(&Outer::inner);
 };
 struct NestedRoot : reg::Bundle {
     REG_BUNDLE(NestedRoot);
     REG_ENTITY(outer, Outer);
-    REG_STATIC_LAYOUT([] {
-        return reg::static_address_space("NESTED")
-            .map(reg::static_view("REGS", 0x100).map(reg::target<&NestedRoot::outer>()), A)
-            .map(reg::static_view("REGS", 0x100).map(reg::target<&NestedRoot::outer>()), B);
+    REG_LAYOUT([](auto layout) {
+        namespace reg = ::reg::compiled;
+        auto view = reg::view("REGS", 0x100)
+                        .map(layout.outer.inner[0], 0x40)
+                        .map(layout.outer.inner[1], 0x60);
+        return reg::address_space("NESTED").map(view, A).map(view, B);
     });
 };
 void nested_groups() {
@@ -519,16 +521,17 @@ struct Inner : reg::RegEntityBundle {
 };
 struct Outer : reg::RegEntityBundle {
     REG_BUNDLE(Outer);
-    REG_REPEAT_GROUP(inner, Inner, 2, 0x40, 0x20, 0x20);
+    REG_REPEAT_ENTITY(inner, Inner, 2);
 };
 struct NestedRoot : reg::Bundle {
     REG_BUNDLE(NestedRoot);
     REG_ENTITY(outer, Outer);
     REG_LAYOUT([](auto layout) {
         namespace reg = ::reg::compiled;
-        return reg::static_address_space("NESTED")
-            .map(reg::static_view("REGS", 0x100).map(layout.outer), A)
-            .map(reg::static_view("REGS", 0x100).map(layout.outer), B);
+        auto view = reg::view("REGS", 0x100)
+                        .map(layout.outer.inner[0], 0x40)
+                        .map(layout.outer.inner[1], 0x60);
+        return reg::address_space("NESTED").map(view, A).map(view, B);
     });
 };
 void nested_groups() {
@@ -682,14 +685,6 @@ void expects_error(std::string_view expected) {
         if (std::string_view(e.what()).find(expected) != std::string_view::npos)
             return;
         throw;
-    } catch (std::string_view e) {
-        if (e.find(expected) != std::string_view::npos)
-            return;
-        throw;
-    } catch (const char* e) {
-        if (std::string_view(e).find(expected) != std::string_view::npos)
-            return;
-        throw;
     }
     throw std::runtime_error("native layout failed to reject an invalid declaration");
 }
@@ -703,13 +698,6 @@ int run() {
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";
-        return 1;
-    } catch (const char* e) {
-        std::cerr << e << "\n";
-        return 1;
-        return 0;
-    } catch (std::string_view e) {
-        std::cerr << e << "\n";
         return 1;
     }
 }

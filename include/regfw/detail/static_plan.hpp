@@ -14,7 +14,6 @@ struct StaticIndexRule {
     std::uint32_t extent{}, coefficient{};
 };
 inline constexpr std::uint32_t STATIC_NONE = UINT32_MAX;
-enum class StaticFlow : std::uint8_t { Generic, Scalar32, Identity };
 struct StaticBinding {
     const Bundle* (*bundle)(void*, const std::array<std::uint32_t, MAX_REG_DIMS>&){};
     std::array<std::uint32_t, MAX_REG_DIMS> selectors{};
@@ -26,7 +25,7 @@ struct StaticBinding {
 struct StaticScope {
     std::string_view name;
     std::uint64_t base{}, size{}, repeat_count{1}, repeat_stride{}, repeat_index{};
-    std::uint32_t parent = STATIC_NONE;
+    std::uint32_t parent = STATIC_NONE, identity = STATIC_NONE;
     std::optional<std::uint32_t> instance;
     AliasAccessPolicy policy;
     AccessRouteKind route = AccessRouteKind::Direct;
@@ -49,8 +48,8 @@ struct StaticIdentity {
     const void* resolver_key{};
     std::string_view resolver_name, resolver_type;
 };
-// One register element as a compile-time geometry unit: byte offset from the
-// mount base and its declaration-linear index. Shared by both backends.
+// One register element geometry unit: byte offset from the mount base and its
+// declaration-linear index. Shared by both layout frontends.
 struct ElementRecord {
     std::uint64_t offset;
     std::uint32_t linear;

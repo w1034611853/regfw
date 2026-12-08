@@ -10,6 +10,8 @@ add_library(regfw STATIC
   src/layout/formula.cpp
   src/layout/instantiate.cpp
   src/runtime/access.cpp
+  src/runtime/resolve.cpp
+  src/runtime/wide_access.cpp
   src/runtime/behaviors.cpp
   src/runtime/bindings.cpp
   src/runtime/callbacks.cpp

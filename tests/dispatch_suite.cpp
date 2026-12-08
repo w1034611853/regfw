@@ -509,13 +509,11 @@ void light_without_identity(std::optional<std::uint32_t> instance) {
     auto words = map.create_reg<std::uint32_t>(
         0, "WORDS", reg::at(0).array(reg::dims(2, 260), reg::strides(1040, 4)), instance);
     reg::Groups groups;
-    groups.group("TABLE")
-        .members(words)
-        .coordinate(L, reg::index<0>)
-        .coordinate(Column, reg::index<1>)
-        .derive(P)
-        .from(Column)
-        .using_resolver(P);
+    groups.group("TABLE",
+                 reg::AccessGroupSpec{
+                     .members = {words},
+                     .coordinates = {{L, 0}, {Column, 1}},
+                     .derive = {reg::map_index(Column, P).using_resolver(P)}});
     groups.install();
     unsigned calls = 0;
     int output = 7;

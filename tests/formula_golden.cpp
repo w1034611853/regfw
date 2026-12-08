@@ -225,11 +225,10 @@ const char* check_golden() {
         }
         if (identities_for[winner->scope] != w.identity)
             return "identity";
-        const auto flow = w.identity != none ? reg::detail::StaticFlow::Identity
-                          : winner->scalar && !effective_pre[winner->scope]
-                              ? reg::detail::StaticFlow::Scalar32
-                              : reg::detail::StaticFlow::Generic;
-        if ((unsigned)flow != w.flow)
+        const unsigned flow = w.identity != none                         ? 2u
+                            : winner->scalar && !effective_pre[winner->scope] ? 1u
+                                                                              : 0u;
+        if (flow != w.flow)
             return "flow";
     }
     return nullptr;

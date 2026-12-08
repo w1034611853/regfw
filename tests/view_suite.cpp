@@ -81,8 +81,6 @@ void fails(F&& action, reg::ErrorKind kind) {
 }
 void automatic_ownership_and_mapping() {
     static_assert(!std::is_copy_constructible_v<reg::RegEntity>);
-    static_assert(std::same_as<reg::TypedReg<std::uint32_t, 1, false>,
-                               reg::RegView<std::uint32_t, 1, false>>);
     reg::RegisterBank<Layout> bank(reg::space(0x4000).name("ENTITY_VIEW"));
     auto& map = bank.map();
     CHECK(map.entity_count() == 7 && map.total_node_data_count() == 17);
@@ -226,25 +224,7 @@ void native_element_views() {
     // Destruction of a borrowed view does not touch the bank.
     saved.reset();
 }
-struct BadView : reg::RegViewBundle {
-    REG_BUNDLE(BadView);
-    REG(ACCIDENTAL_STORAGE, std::uint32_t, reg::at(0));
-};
-struct NestedBadView : reg::RegViewBundle {
-    REG_BUNDLE(NestedBadView);
-    REG_GROUP(child, Business, 0, 0x100);
-};
 void invalid_views() {
-    fails(
-        [] {
-            reg::RegisterBank<BadView> bad(reg::space(0x100).name("BAD"));
-        },
-        reg::ErrorKind::Configuration);
-    fails(
-        [] {
-            reg::RegisterBank<NestedBadView> bad(reg::space(0x100).name("NESTED_BAD"));
-        },
-        reg::ErrorKind::Configuration);
     reg::RegisterBank<Shared> first(reg::space(0x100).name("FIRST"));
     reg::RegisterBank<Shared> second(reg::space(0x100).name("SECOND"));
     fails(
@@ -781,7 +761,7 @@ void conflict(F fn) {
 }
 void randomized(bool storage) {
     reg::RegisterMap map(0x10000, "ROOT");
-    Probe p(reg::RegScope(map, 0, 0x10000, "P", {}, {}, {}, 1, 0, 0, false, storage));
+    Probe p(reg::RegScope(map, 0, 0x10000, "P", {}, {}, {}, 1, 0, 0, storage));
     std::vector<std::pair<unsigned, unsigned>> accepted;
     std::mt19937 rng(3000);
     for (unsigned n = 0; n < 1800; ++n) {
@@ -809,7 +789,7 @@ void randomized(bool storage) {
 }
 void holes_and_arrays(bool storage) {
     reg::RegisterMap map(0x1000, "ROOT");
-    Probe p(reg::RegScope(map, 0, 0x1000, "P", {}, {}, {}, 1, 0, 0, false, storage));
+    Probe p(reg::RegScope(map, 0, 0x1000, "P", {}, {}, {}, 1, 0, 0, storage));
     auto even = p.add<std::uint32_t>("EVEN", reg::at(0).array(reg::dims(8), reg::strides(8)));
     auto odd = p.add<std::uint32_t>("ODD", reg::at(4).array(reg::dims(8), reg::strides(8)));
     auto matrix =
@@ -853,7 +833,7 @@ void holes_and_arrays(bool storage) {
 }
 void contiguous_claims(bool storage) {
     reg::RegisterMap map(0x1000, "ROOT");
-    Probe p(reg::RegScope(map, 0, 0x1000, "P", {}, {}, {}, 1, 0, 0, false, storage));
+    Probe p(reg::RegScope(map, 0, 0x1000, "P", {}, {}, {}, 1, 0, 0, storage));
     auto transposed = p.add<std::uint32_t>(
         "TRANSPOSED", reg::at(0x100).array(reg::dims(3, 2), reg::strides(4, 12)));
     auto adjacent = p.add<std::uint32_t>("ADJACENT", reg::at(0x118));

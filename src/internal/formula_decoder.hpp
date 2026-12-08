@@ -686,5 +686,11 @@ void FormulaDecoder::for_each_word(F f) const {
         if (decode(address, entry))
             f(address, entry);
 }
+FormulaArraySpec make_formula_array_spec(const EntityState& node,
+                                         std::vector<std::vector<ElementRecord>>& sparse_tables,
+                                         std::uint32_t max_table_elements = 16384);
+std::uint32_t intern_formula_array_spec(FormulaArraySpec spec,
+                                        std::vector<FormulaArraySpec>& arrays,
+                                        std::vector<std::vector<ElementRecord>>& sparse_tables);
 } // namespace detail
 } // namespace reg
