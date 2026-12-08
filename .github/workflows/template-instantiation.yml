@@ -1,0 +1,109 @@
+name: Template instantiation benchmark
+
+on:
+  pull_request:
+    branches: [sync]
+  workflow_dispatch:
+
+concurrency:
+  group: template-instantiation-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  compare-template-cost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Prepare sync baseline worktree
+        run: |
+          git fetch origin sync
+          git worktree add /tmp/regfw-sync-baseline origin/sync
+      - name: Generate BMU-shaped sources
+        run: |
+          python3 benchmarks/template_instantiation/generate.py \
+            --out /tmp/bmu-template-auto.cpp --schema-mode auto
+          python3 benchmarks/template_instantiation/generate.py \
+            --out /tmp/bmu-template-explicit.cpp --schema-mode explicit
+      - name: Capture required clang-format changes
+        run: |
+          if command -v clang-format-17 >/dev/null 2>&1; then
+            fmt=clang-format-17
+          elif command -v clang-format >/dev/null 2>&1; then
+            fmt=clang-format
+          else
+            sudo apt-get update
+            sudo apt-get install -y clang-format-17
+            fmt=clang-format-17
+          fi
+          "$fmt" -i include/regfw/detail/static_metadata.hpp include/regfw/static_layout.hpp
+          git diff -- include/regfw/detail/static_metadata.hpp include/regfw/static_layout.hpp \
+            > /tmp/regfw-clang-format.patch
+          cat /tmp/regfw-clang-format.patch
+      - name: Upload clang-format patch
+        uses: actions/upload-artifact@v4
+        with:
+          name: regfw-clang-format-patch
+          path: /tmp/regfw-clang-format.patch
+      - name: Compare automatic schema compile/runtime
+        run: |
+          set -o pipefail
+          python3 benchmarks/template_instantiation/measure.py \
+            --base /tmp/regfw-sync-baseline \
+            --candidate "$GITHUB_WORKSPACE" \
+            --source /tmp/bmu-template-auto.cpp \
+            --out /tmp/template-instantiation-results-auto \
+            --optimization O0 --iterations 100000 --runtime-repeats 5 --compile-repeats 3 \
+            | tee /tmp/template-instantiation-results-auto.stdout
+      - name: Compare explicit REG_SCHEMA compile
+        run: |
+          set -o pipefail
+          python3 benchmarks/template_instantiation/measure.py \
+            --base /tmp/regfw-sync-baseline \
+            --candidate "$GITHUB_WORKSPACE" \
+            --source /tmp/bmu-template-explicit.cpp \
+            --out /tmp/template-instantiation-results-explicit \
+            --compile-only --compile-repeats 1 \
+            | tee /tmp/template-instantiation-results-explicit.stdout
+      - name: Publish benchmark summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          print('## BMU-shaped template benchmark')
+          for mode in ('auto', 'explicit'):
+              path=Path(f'/tmp/template-instantiation-results-{mode}/results.json')
+              if not path.exists():
+                  continue
+              d=json.loads(path.read_text())
+              print(f'### {mode} schema')
+              print('| Compiler mode / metric | sync baseline | candidate | change |')
+              print('|---|---:|---:|---:|')
+              for opt in d['compile']['base']:
+                  b=d['compile']['base'][opt]; c=d['compile']['candidate'][opt]
+                  for key,label in [('wall_seconds','compile seconds'),('peak_rss_kib','peak RSS KiB')]:
+                      change=(c[key]/b[key]-1)*100 if b[key] else 0
+                      print(f'| {opt} {label} | {b[key]:.2f} | {c[key]:.2f} | {change:+.1f}% |')
+              if d.get('runtime'):
+                  print()
+                  print('| Runtime metric | sync baseline | candidate | change |')
+                  print('|---|---:|---:|---:|')
+                  for key,label in [('construct_ns','construct ns'),('finish_ns','finish ns'),('ns_per_mmio_transaction','MMIO ns/transaction')]:
+                      b=d['runtime']['base']['median'][key]; c=d['runtime']['candidate']['median'][key]
+                      change=(c/b-1)*100 if b else 0
+                      print(f'| {label} | {b:.1f} | {c:.1f} | {change:+.1f}% |')
+                  print('Checksums:', d['runtime']['base']['checksum'], d['runtime']['candidate']['checksum'])
+              print()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: template-instantiation-results
+          path: /tmp/template-instantiation-results-*
+          if-no-files-found: warn
