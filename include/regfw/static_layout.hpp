@@ -958,7 +958,8 @@ template <class B, class Path, std::size_t... I>
     decltype(B::template _regfw_symbol_mixin<B, Path>(SymbolDeclarationIndex<I>{}))::type... {
     SymbolSelectors _regfw_selectors;
     constexpr explicit SymbolObject(SymbolSelectors s = {})
-        : decltype(B::template _regfw_symbol_mixin<B, Path>(SymbolDeclarationIndex<I>{}))::type(s)...,
+        : decltype(B::template _regfw_symbol_mixin<B, Path>(SymbolDeclarationIndex<I>{}))::type(
+              s)...,
           _regfw_selectors(s) {
     }
     constexpr auto _regfw_target() const
