@@ -14,15 +14,28 @@ struct StaticBundleMember {
     static constexpr const auto& spec = Spec;
     std::string_view name;
 };
-template <class...>
-struct StaticUnique : std::true_type {};
-template <class T, class... Rest>
-struct StaticUnique<T, Rest...>
-    : std::bool_constant<(!std::same_as<T, Rest> && ...) && StaticUnique<Rest...>::value> {};
+// Give each member pointer a distinct addressable identity. This keeps duplicate
+// schema validation in one consteval loop instead of building an O(N^2) tree
+// of pairwise type comparisons for large register bundles.
+template <auto Member>
+inline constexpr unsigned char StaticMemberIdentity{};
+
+template <auto... Members>
+consteval bool static_unique_members() {
+    constexpr std::array<const void*, sizeof...(Members)> identities{
+        static_cast<const void*>(&StaticMemberIdentity<Members>)...};
+    for (std::size_t i = 0; i < identities.size(); ++i) {
+        for (std::size_t j = i + 1; j < identities.size(); ++j) {
+            if (identities[i] == identities[j])
+                return false;
+        }
+    }
+    return true;
+}
+
 template <class B, auto... Members>
 constexpr auto static_schema() {
-    static_assert(StaticUnique<std::integral_constant<decltype(Members), Members>...>::value,
-                  "duplicate REG_SCHEMA member");
+    static_assert(static_unique_members<Members...>(), "duplicate REG_SCHEMA member");
     return std::tuple{B::template _regfw_static_member<B>(
         std::integral_constant<decltype(Members), Members>{})...};
 }
