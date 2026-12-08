@@ -84,11 +84,25 @@ template <class Path, auto Member>
 using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 } // namespace reg::detail
 
-#define REGFW_DETAIL_AUTO_MEMBER(NAME)                                                             \
-    static constexpr auto _regfw_##NAME##_ordinal =                                                \
+// GCC and Clang expose __COUNTER__. Anchor it once per REG_BUNDLE so
+// declaration ordinals are O(1) per member instead of re-running overload
+// probing for every declaration. Keep the standard-C++ fallback.
+#if defined(__COUNTER__)
+#define REGFW_DETAIL_AUTO_COUNTER_BASE                                                            \
+    static constexpr std::size_t _regfw_auto_counter_base = __COUNTER__;
+#define REGFW_DETAIL_AUTO_ORDINAL(NAME)                                                           \
+    static constexpr auto _regfw_##NAME##_ordinal = __COUNTER__ - _regfw_auto_counter_base - 1;
+#else
+#define REGFW_DETAIL_AUTO_COUNTER_BASE
+#define REGFW_DETAIL_AUTO_ORDINAL(NAME)                                                           \
+    static constexpr auto _regfw_##NAME##_ordinal =                                               \
         ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) {            \
             return {};                                                                             \
-        });                                                                                        \
+        });
+#endif
+
+#define REGFW_DETAIL_AUTO_MEMBER(NAME)                                                             \
+    REGFW_DETAIL_AUTO_ORDINAL(NAME)                                                               \
     static auto _regfw_auto_probe(::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal + 1>)    \
         -> std::true_type;                                                                         \
     template <class RegfwOwner>                                                                    \
