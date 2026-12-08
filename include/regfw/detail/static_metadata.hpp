@@ -91,15 +91,17 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 #define REGFW_DETAIL_AUTO_COUNTER_BASE                                                             \
     static constexpr std::size_t _regfw_auto_counter_base = __COUNTER__;
 #define REGFW_DETAIL_AUTO_ORDINAL(NAME)                                                            \
-    static constexpr auto _regfw_##NAME##_ordinal = []<class RegfwCounterOwner = RegBundleType>() consteval { \
-        if constexpr (requires { RegfwCounterOwner::_regfw_auto_counter_base; }) {                    \
-            return __COUNTER__ - RegfwCounterOwner::_regfw_auto_counter_base - 1;                     \
-        } else {                                                                                      \
-            return ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) {    \
-                return {};                                                                             \
-            });                                                                                        \
-        }                                                                                              \
-    }();
+    static constexpr auto _regfw_##NAME##_ordinal =                                                \
+        []<class RegfwCounterOwner = RegBundleType>() consteval {                                  \
+        if constexpr (requires { RegfwCounterOwner::_regfw_auto_counter_base; }) {                 \
+            return __COUNTER__ - RegfwCounterOwner::_regfw_auto_counter_base - 1;                  \
+        } else {                                                                                   \
+            return ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) { \
+                return {};                                                                         \
+            });                                                                                    \
+        }                                                                                          \
+    }                                                                                              \
+    ();
 #else
 #define REGFW_DETAIL_AUTO_COUNTER_BASE
 #define REGFW_DETAIL_AUTO_ORDINAL(NAME)                                                           \
