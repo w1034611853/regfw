@@ -40,25 +40,32 @@ struct DeclarationIndex {};
 // Bundle-only declaration ordinals. Register leaves never enter this sequence.
 template <std::size_t I>
 struct SymbolDeclarationIndex {};
-template <std::size_t I, class F>
+template <std::size_t I, class F, template <std::size_t> class Index = DeclarationIndex>
 constexpr bool declaration_exists() {
-    return requires(F f) { f(DeclarationIndex<I>{}); };
+    return requires(F f) { f(Index<I>{}); };
 }
-template <std::size_t Lo, std::size_t Hi, class F>
+template <std::size_t Lo,
+          std::size_t Hi,
+          class F,
+          template <std::size_t> class Index = DeclarationIndex>
 consteval std::size_t declaration_search() {
     if constexpr (Hi - Lo == 1)
         return Lo;
-    else if constexpr (declaration_exists<(Lo + Hi) / 2, F>())
-        return declaration_search<(Lo + Hi) / 2, Hi, F>();
+    else if constexpr (declaration_exists<(Lo + Hi) / 2, F, Index>())
+        return declaration_search<(Lo + Hi) / 2, Hi, F, Index>();
     else
-        return declaration_search<Lo, (Lo + Hi) / 2, F>();
+        return declaration_search<Lo, (Lo + Hi) / 2, F, Index>();
 }
-template <class F, std::size_t Hi = 1>
+template <class F, std::size_t Hi = 1, template <std::size_t> class Index = DeclarationIndex>
 consteval std::size_t declaration_count(F) {
-    if constexpr (declaration_exists<Hi, F>())
-        return declaration_count<F, Hi * 2>(F{});
+    if constexpr (declaration_exists<Hi, F, Index>())
+        return declaration_count<F, Hi * 2, Index>(F{});
     else
-        return declaration_search<0, Hi, F>();
+        return declaration_search<0, Hi, F, Index>();
+}
+template <template <std::size_t> class Index, class F>
+consteval std::size_t declaration_count_for(F f) {
+    return declaration_count<F, 1, Index>(f);
 }
 template <class B>
 consteval std::size_t automatic_member_count() {
@@ -68,9 +75,8 @@ consteval std::size_t automatic_member_count() {
 }
 template <class B>
 consteval std::size_t automatic_symbol_member_count() {
-    return declaration_count([](auto i) -> decltype(B::_regfw_symbol_auto_probe(i)) {
-        return {};
-    });
+    return declaration_count_for<SymbolDeclarationIndex>(
+        [](auto i) -> decltype(B::_regfw_symbol_auto_probe(i)) { return {}; });
 }
 template <class B, std::size_t... I>
 constexpr auto automatic_schema(std::index_sequence<I...>) {
@@ -101,9 +107,8 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
         if constexpr (requires { RegfwCounterOwner::_regfw_symbol_counter_base; }) {               \
             return __COUNTER__ - RegfwCounterOwner::_regfw_symbol_counter_base - 1;                \
         } else {                                                                                     \
-            return ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_symbol_auto_probe(i)) { \
-                return {};                                                                            \
-            });                                                                                       \
+            return ::reg::detail::declaration_count_for<::reg::detail::SymbolDeclarationIndex>(     \
+                [](auto i) -> decltype(_regfw_symbol_auto_probe(i)) { return {}; });                                                                                       \
         }                                                                                             \
     }();
 #else
