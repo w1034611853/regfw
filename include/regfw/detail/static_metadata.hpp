@@ -37,6 +37,9 @@ namespace reg::detail {
 // No global counter, line number, friend injection or runtime registration.
 template <std::size_t I>
 struct DeclarationIndex {};
+// Bundle-only declaration ordinals. Register leaves never enter this sequence.
+template <std::size_t I>
+struct SymbolDeclarationIndex {};
 template <std::size_t I, class F>
 constexpr bool declaration_exists() {
     return requires(F f) { f(DeclarationIndex<I>{}); };
@@ -63,6 +66,12 @@ consteval std::size_t automatic_member_count() {
         return {};
     });
 }
+template <class B>
+consteval std::size_t automatic_symbol_member_count() {
+    return declaration_count([](auto i) -> decltype(B::_regfw_symbol_auto_probe(i)) {
+        return {};
+    });
+}
 template <class B, std::size_t... I>
 constexpr auto automatic_schema(std::index_sequence<I...>) {
     return std::tuple{B::template _regfw_auto_member<B>(DeclarationIndex<I>{})...};
@@ -84,19 +93,31 @@ template <class Path, auto Member>
 using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 } // namespace reg::detail
 
-#define REGFW_DETAIL_AUTO_MEMBER(NAME)                                                             \
+#define REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                     \
     static constexpr auto _regfw_##NAME##_ordinal =                                                \
         ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_auto_probe(i)) {            \
             return {};                                                                             \
         });                                                                                        \
-    static auto _regfw_auto_probe(::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal + 1>)    \
+    static auto _regfw_auto_probe(::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal + 1>)   \
         -> std::true_type;                                                                         \
     template <class RegfwOwner>                                                                    \
     static constexpr auto _regfw_auto_member(                                                      \
         ::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal>) {                                \
         return _regfw_static_member<RegfwOwner>(                                                   \
             std::integral_constant<decltype(&RegfwOwner::NAME), &RegfwOwner::NAME>{});             \
-    }                                                                                              \
+    }
+
+#define REGFW_DETAIL_AUTO_MEMBER_NO_SYMBOL(NAME) REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)
+
+#define REGFW_DETAIL_AUTO_MEMBER(NAME)                                                             \
+    REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                          \
+    static constexpr auto _regfw_##NAME##_symbol_ordinal =                                        \
+        ::reg::detail::declaration_count([](auto i) -> decltype(_regfw_symbol_auto_probe(i)) {     \
+            return {};                                                                             \
+        });                                                                                        \
+    static auto _regfw_symbol_auto_probe(                                                          \
+        ::reg::detail::SymbolDeclarationIndex<_regfw_##NAME##_symbol_ordinal + 1>)                \
+        -> std::true_type;                                                                         \
     template <class RegfwOwner, class RegfwPath>                                                   \
     struct _regfw_##NAME##_symbol {                                                                \
         ::reg::detail::SymbolMemberValueT<RegfwPath, &RegfwOwner::NAME> NAME;                      \
@@ -104,5 +125,6 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
         }                                                                                          \
     };                                                                                             \
     template <class RegfwOwner, class RegfwPath>                                                   \
-    static auto _regfw_symbol_mixin(::reg::detail::DeclarationIndex<_regfw_##NAME##_ordinal>)      \
+    static auto _regfw_symbol_mixin(                                                               \
+        ::reg::detail::SymbolDeclarationIndex<_regfw_##NAME##_symbol_ordinal>)                    \
         -> std::type_identity<_regfw_##NAME##_symbol<RegfwOwner, RegfwPath>>
