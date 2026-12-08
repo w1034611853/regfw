@@ -988,7 +988,7 @@ inline auto scope(RegisterMap& map,
 // MMIO, callbacks, storage and direct references retain the target's options.
 #define REG_BUNDLE(TYPE)                                                                           \
     using RegBundleType = TYPE;                                                                    \
-    REGFW_DETAIL_AUTO_COUNTER_BASE                                                                \
+    REGFW_DETAIL_AUTO_COUNTER_BASE                                                                 \
     REGFW_DETAIL_INIT_CTOR explicit TYPE(::reg::RegScope scope)                                    \
         : RegBundleBase(std::move(scope)) {                                                        \
     }                                                                                              \
