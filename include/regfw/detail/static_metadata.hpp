@@ -121,8 +121,10 @@ using SymbolMemberValueT = typename SymbolMemberValue<Path, Member>::type;
 #define REGFW_DETAIL_SYMBOL_COUNTER_BASE
 #define REGFW_DETAIL_AUTO_SYMBOL_ORDINAL(NAME)                                                     \
     static constexpr auto _regfw_##NAME##_symbol_ordinal =                                         \
-        ::reg::detail::declaration_count_for<::reg::detail::SymbolDeclarationIndex>(              \
-            [](auto i) -> decltype(_regfw_symbol_auto_probe(i)) { return {}; });
+        ::reg::detail::declaration_count_for<::reg::detail::SymbolDeclarationIndex>(               \
+            [](auto i) -> decltype(_regfw_symbol_auto_probe(i)) {                                  \
+                return {};                                                                         \
+            });
 #endif
 
 #define REGFW_DETAIL_AUTO_MEMBER_COMMON(NAME)                                                      \
