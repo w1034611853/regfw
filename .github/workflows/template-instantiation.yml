@@ -41,8 +41,8 @@ jobs:
             sudo apt-get install -y clang-format-17
             fmt=clang-format-17
           fi
-          "$fmt" -i include/regfw/detail/static_metadata.hpp include/regfw/static_layout.hpp
-          git diff -- include/regfw/detail/static_metadata.hpp include/regfw/static_layout.hpp \
+          "$fmt" -i include/regfw/detail/static_metadata.hpp include/regfw/dsl.hpp include/regfw/static_layout.hpp
+          git diff -- include/regfw/detail/static_metadata.hpp include/regfw/dsl.hpp include/regfw/static_layout.hpp \
             > /tmp/regfw-clang-format.patch
           cat /tmp/regfw-clang-format.patch
       - name: Upload clang-format patch
@@ -90,6 +90,14 @@ jobs:
                   for key,label in [('wall_seconds','compile seconds'),('peak_rss_kib','peak RSS KiB')]:
                       change=(c[key]/b[key]-1)*100 if b[key] else 0
                       print(f'| {opt} {label} | {b[key]:.2f} | {c[key]:.2f} | {change:+.1f}% |')
+                  for key,label in [('template_instantiation_seconds','template instantiation s'),
+                                    ('constant_expression_seconds','constant evaluation s'),
+                                    ('overload_resolution_seconds','overload resolution s'),
+                                    ('symbol_output_seconds','symbol output s')]:
+                      bv=b.get('time_report',{}).get(key); cv=c.get('time_report',{}).get(key)
+                      if bv is not None and cv is not None:
+                          change=(cv/bv-1)*100 if bv else 0
+                          print(f'| {opt} {label} | {bv:.2f} | {cv:.2f} | {change:+.1f}% |')
               if d.get('runtime'):
                   print()
                   print('| Runtime metric | sync baseline | candidate | change |')
