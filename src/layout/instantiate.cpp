@@ -1,5 +1,11 @@
 #include "internal/runtime_impl.hpp"
+#include <map>
 namespace reg {
+namespace detail {
+struct ClaimMap {
+    std::map<std::uint64_t, RegRegion> entries;
+};
+} // namespace detail
 detail::AccessFailure Groups::apply_index(const detail::StaticIndexRule& rule,
                                           const detail::AccessResolverSlot& slot,
                                           RegAccessInfo& info) {
@@ -279,14 +285,14 @@ void RegScope::finish_reg(std::string_view name,
                           unsigned occupied,
                           detail::EntityState* node) {
     if (const auto contiguous = contiguous_span(node->dims, node->layout().strides, occupied))
-        claims.try_emplace(addresses.front(),
-                           addresses.front(),
-                           contiguous,
-                           std::string(name),
-                           node->declaration_location);
+        claims->entries.try_emplace(addresses.front(),
+                                    addresses.front(),
+                                    contiguous,
+                                    std::string(name),
+                                    node->declaration_location);
     else
         for (auto address : addresses)
-            claims.try_emplace(
+            claims->entries.try_emplace(
                 address, address, occupied, std::string(name), node->declaration_location);
     for (auto set = reset_set; set; set = set->parent)
         set->nodes.push_back(node);
@@ -295,6 +301,7 @@ void RegScope::finish_reg(std::string_view name,
 detail::EntityState* RegScope::reg_node(std::string_view name,
                                         const detail::RegisterConfig& spec,
                                         const detail::StorageType& type,
+                                        const void* token,
                                         bool dynamic) {
     if (view_only_)
         throw Error("RegViewBundle cannot create RegEntity storage: " + std::string(name),
@@ -304,6 +311,7 @@ detail::EntityState* RegScope::reg_node(std::string_view name,
                                   detail::join_name(region_.name(), name),
                                   spec,
                                   type,
+                                  token,
                                   instance,
                                   default_reset_scope,
                                   storage_only_);
@@ -343,7 +351,8 @@ RegScope::RegScope(RegisterMap& m,
                    bool view_only,
                    bool storage_only)
     : map(&m), region_(base, size, std::move(name)), instance(inst), default_reset_scope(rs),
-      reset_set(std::make_shared<detail::ResetSet>()), view_only_(view_only),
+      reset_set(std::make_shared<detail::ResetSet>()),
+      claims(std::make_shared<detail::ClaimMap>()), view_only_(view_only),
       storage_only_(storage_only) {
     if (m.is_finalized() || !size || base % 4 || size % 4 || base > m.size_bytes() ||
         size > m.size_bytes() - base)
@@ -372,12 +381,12 @@ void RegScope::check_claim(std::uint64_t offset,
     if (!size || offset % 4 || size % 4 || offset > region_.size() ||
         size > region_.size() - offset)
         (void)region_.subregion(offset, size, std::string(name), at);
-    auto next = claims.lower_bound(offset);
+    auto next = claims->entries.lower_bound(offset);
     const RegRegion* conflict = nullptr;
-    if (next != claims.end() &&
+    if (next != claims->entries.end() &&
         detail::overlaps(offset, size, next->second.base(), next->second.size()))
         conflict = &next->second;
-    if (next != claims.begin()) {
+    if (next != claims->entries.begin()) {
         const auto& previous = std::prev(next)->second;
         if (detail::overlaps(offset, size, previous.base(), previous.size()))
             conflict = &previous;
@@ -402,7 +411,7 @@ void RegScope::claim(std::uint64_t offset,
                      std::string name,
                      std::source_location at) {
     check_claim(offset, size, name, at);
-    claims.try_emplace(offset, offset, size, std::move(name), at);
+    claims->entries.try_emplace(offset, offset, size, std::move(name), at);
 }
 
 } // namespace reg

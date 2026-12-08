@@ -8,14 +8,18 @@ namespace reg::detail {
 template <class T>
 inline constexpr unsigned char value_type_token = 0;
 template <class T>
-inline constexpr bool direct_wide_storage_v = [] {
+consteval bool compute_direct_wide_storage() {
     if constexpr (std::same_as<T, WideRegData>)
         return true;
+    else if constexpr (std::is_fundamental_v<T> || std::is_enum_v<T>)
+        return false;
     else
         return requires(T& v) {
             { v.u2048 } -> std::same_as<WideRegData&>;
         };
-}();
+}
+template <class T>
+inline constexpr bool direct_wide_storage_v = compute_direct_wide_storage<T>();
 class PreparedRestore {
   public:
     virtual ~PreparedRestore() = default;
@@ -55,7 +59,8 @@ class TypedStorage final : public ValueStorage {
         explicit Restore(TypedStorage* storage) : target(storage) {
         }
         void commit() noexcept override {
-            std::copy(staged.begin(), staged.end(), target->values_.begin());
+            for (std::size_t i = 0; i < staged.size(); ++i)
+                target->values_[i] = staged[i];
         }
     };
 
@@ -123,54 +128,56 @@ class TypedStorage final : public ValueStorage {
 struct StorageType {
     std::size_t bytes, alignment;
     unsigned bits, word_bytes;
-    const void* token;
     void (*construct)(void*, std::size_t, WideRegData);
     WideRegData* (*wide_pointer)(void*);
     std::unique_ptr<ValueStorage> (*custom_factory)(std::size_t, WideRegData);
     bool direct_wide;
 };
 std::unique_ptr<ValueStorage>
-make_storage(const StorageType& type, std::size_t count, WideRegData initial);
+make_storage(const StorageType& type, const void* token, std::size_t count, WideRegData initial);
 template <class T>
-inline constexpr StorageType storage_type = [] {
-    static_assert(__is_trivially_copyable(T) && __is_nothrow_assignable(T&, const T&),
-                  "register values must be trivially copyable and support non-throwing assignment");
-    static_assert(
-        value_bits<T> == 8 || value_bits<T> == 16 || value_bits<T> == 32 || value_bits<T> == 64 ||
-            (wide_value_v<T> && value_bits<T> <= MAX_REGISTER_BITS && value_bits<T> % 8 == 0),
-        "register storage must be 8/16/32/64 or byte-aligned wide <=MAX_REGISTER_BITS bits");
+consteval unsigned storage_word_bytes() {
+    if constexpr (native_value_v<T>)
+        return NativeCodec<T>::Member::word_bytes;
+    else if constexpr (is_wide_uint_v<T>)
+        return 8;
+    else
+        return sizeof(T);
+}
+template <class T>
+consteval bool storage_is_native() {
+    return native_value_v<T> || (std::integral<T> && !std::same_as<T, bool>) || std::is_enum_v<T> ||
+           is_wide_uint_v<T>;
+}
+template <class T>
+consteval bool storage_needs_construct() {
+    if constexpr (__is_trivial(T))
+        return false;
+    else
+        return !(std::is_trivially_destructible_v<T> &&
+                 (std::is_aggregate_v<T> || std::is_trivially_copy_constructible_v<T> ||
+                  std::is_trivially_move_constructible_v<T>));
+}
+template <class T>
+consteval StorageType make_custom_storage_type() {
     StorageType type{sizeof(T),
                      alignof(T),
                      value_bits<T>,
                      0,
-                     &value_type_token<T>,
                      nullptr,
                      nullptr,
                      nullptr,
                      direct_wide_storage_v<T>};
-    if constexpr (native_value_v<T> || (std::integral<T> && !std::same_as<T, bool>) ||
-                  std::is_enum_v<T> || is_wide_uint_v<T>) {
-        if constexpr (native_value_v<T>)
-            type.word_bytes = NativeCodec<T>::Member::word_bytes;
-        else if constexpr (is_wide_uint_v<T>)
-            type.word_bytes = 8;
-        else
-            type.word_bytes = sizeof(T);
-        // C++20 [intro.object]: operator new implicitly creates objects of
-        // implicit-lifetime types. Common trivial raw unions need no per-T
-        // initialization function. Non-eligible native classes stay explicit.
-        if constexpr (!__is_trivial(T)) {
-            if constexpr (!(std::is_trivially_destructible_v<T> &&
-                            (std::is_aggregate_v<T> || std::is_trivially_copy_constructible_v<T> ||
-                             std::is_trivially_move_constructible_v<T>))) {
-                type.construct = +[](void* memory, std::size_t count, WideRegData raw) {
-                    const auto value = value_from_data<T>(raw);
-                    for (std::size_t i = 0; i < count; ++i)
-                        std::construct_at(
-                            reinterpret_cast<T*>(static_cast<std::byte*>(memory) + i * sizeof(T)),
-                            value);
-                };
-            }
+    if constexpr (storage_is_native<T>()) {
+        type.word_bytes = storage_word_bytes<T>();
+        if constexpr (storage_needs_construct<T>()) {
+            type.construct = +[](void* memory, std::size_t count, WideRegData raw) {
+                const auto value = value_from_data<T>(raw);
+                for (std::size_t i = 0; i < count; ++i)
+                    std::construct_at(
+                        reinterpret_cast<T*>(static_cast<std::byte*>(memory) + i * sizeof(T)),
+                        value);
+            };
         }
         if constexpr (std::same_as<T, WideRegData>)
             type.wide_pointer = +[](void* memory) {
@@ -186,7 +193,29 @@ inline constexpr StorageType storage_type = [] {
             return std::make_unique<TypedStorage<T>>(count, initial);
         };
     return type;
-}();
+}
+template <std::size_t Bytes, std::size_t Align, unsigned Bits, unsigned WordBytes>
+inline constexpr StorageType native_storage_shape{
+    Bytes, Align, Bits, WordBytes, nullptr, nullptr, nullptr, false};
+template <class T>
+inline constexpr StorageType custom_storage_type = make_custom_storage_type<T>();
+template <class T>
+consteval const StorageType& storage_type_for() {
+    static_assert(__is_trivially_copyable(T) && __is_nothrow_assignable(T&, const T&),
+                  "register values must be trivially copyable and support non-throwing assignment");
+    static_assert(
+        value_bits<T> == 8 || value_bits<T> == 16 || value_bits<T> == 32 || value_bits<T> == 64 ||
+            (wide_value_v<T> && value_bits<T> <= MAX_REGISTER_BITS && value_bits<T> % 8 == 0),
+        "register storage must be 8/16/32/64 or byte-aligned wide <=MAX_REGISTER_BITS bits");
+    if constexpr (storage_is_native<T>() && !storage_needs_construct<T>() &&
+                  !direct_wide_storage_v<T>)
+        return native_storage_shape<sizeof(T),
+                                    alignof(T),
+                                    value_bits<T>,
+                                    storage_word_bytes<T>()>;
+    else
+        return custom_storage_type<T>;
+}
 
 // Direct data members are aliases into the real T object, not cached copies.
 // Other user-defined members remain available through T& or ref()/operator->.
@@ -224,30 +253,36 @@ struct ArrayRoot {
 };
 
 template <class T>
-inline constexpr unsigned direct_member_mask = [] {
-    unsigned mask = 0;
-    if constexpr (requires { &T::bits; })
-        mask |= 1u;
-    if constexpr (requires { &T::u8; })
-        mask |= 2u;
-    if constexpr (requires { &T::u16; })
-        mask |= 4u;
-    if constexpr (requires { &T::u32; })
-        mask |= 8u;
-    if constexpr (requires { &T::u64; })
-        mask |= 16u;
-    if constexpr (requires { &T::u128; })
-        mask |= 32u;
-    if constexpr (requires { &T::u256; })
-        mask |= 64u;
-    if constexpr (requires { &T::u512; })
-        mask |= 128u;
-    if constexpr (requires { &T::u1024; })
-        mask |= 256u;
-    if constexpr (requires { &T::u2048; })
-        mask |= 512u;
-    return mask;
-}();
+consteval unsigned compute_direct_member_mask() {
+    if constexpr (std::is_fundamental_v<T> || std::is_enum_v<T>)
+        return 0u;
+    else {
+        unsigned mask = 0;
+        if constexpr (requires { &T::bits; })
+            mask |= 1u;
+        if constexpr (requires { &T::u8; })
+            mask |= 2u;
+        if constexpr (requires { &T::u16; })
+            mask |= 4u;
+        if constexpr (requires { &T::u32; })
+            mask |= 8u;
+        if constexpr (requires { &T::u64; })
+            mask |= 16u;
+        if constexpr (requires { &T::u128; })
+            mask |= 32u;
+        if constexpr (requires { &T::u256; })
+            mask |= 64u;
+        if constexpr (requires { &T::u512; })
+            mask |= 128u;
+        if constexpr (requires { &T::u1024; })
+            mask |= 256u;
+        if constexpr (requires { &T::u2048; })
+            mask |= 512u;
+        return mask;
+    }
+}
+template <class T>
+inline constexpr unsigned direct_member_mask = compute_direct_member_mask<T>();
 template <class T, unsigned Mask = direct_member_mask<T>>
 struct DirectValueMembers : Direct_bits<T>,
                             Direct_u8<T>,

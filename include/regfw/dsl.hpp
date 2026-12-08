@@ -3,7 +3,6 @@
 #include "detail/static_metadata.hpp"
 #include <utility>
 #include <new>
-#include <map>
 namespace reg {
 struct AccessGroupSpec;
 template <unsigned I>
@@ -277,6 +276,7 @@ class RegRegion {
     }
 };
 namespace detail {
+struct ClaimMap;
 struct ResetSet {
     std::vector<detail::EntityState*> nodes;
     std::shared_ptr<detail::ResetSet> parent;
@@ -502,7 +502,7 @@ class RegScope {
     std::vector<RegRegion> exports;
     // Validated, non-overlapping intervals; construction must not scan all
     // earlier array elements for every new declaration.
-    std::map<std::uint64_t, RegRegion> claims;
+    std::shared_ptr<detail::ClaimMap> claims;
     bool view_only_{};
     bool storage_only_{};
 
@@ -554,19 +554,21 @@ class RegScope {
     detail::EntityState* reg_node(std::string_view name,
                                   const detail::RegisterConfig& spec,
                                   const detail::StorageType& type,
+                                  const void* token,
                                   bool dynamic = false);
-    template <bool Wide, std::size_t R, class B, bool A>
+    template <bool Wide, std::size_t R, class B, bool A, bool W>
     REGFW_DETAIL_NOINLINE detail::EntityState* reg_spec(std::string_view name,
-                                                        const RegisterSpec<R, B, A>& spec,
+                                                        const RegisterSpec<R, B, A, W>& spec,
                                                         const detail::StorageType& type,
+                                                        const void* token,
                                                         bool dynamic = false) {
-        return reg_node(name, detail::register_config<Wide>(spec), type, dynamic);
+        return reg_node(name, detail::register_config<Wide>(spec), type, token, dynamic);
     }
-    template <class T, std::size_t R, class B, bool A>
+    template <class T, std::size_t R, class B, bool A, bool W>
     REGFW_DETAIL_INIT_CTOR auto
-    reg(std::string_view name, const RegisterSpec<R, B, A>& spec, bool dynamic = false) {
-        auto* node =
-            reg_spec<detail::wide_value_v<T>>(name, spec, detail::storage_type<T>, dynamic);
+    reg(std::string_view name, const RegisterSpec<R, B, A, W>& spec, bool dynamic = false) {
+        auto* node = reg_spec<detail::wide_value_v<T>>(
+            name, spec, detail::storage_type_for<T>(), &detail::value_type_token<T>, dynamic);
         return RegView<T, R, !A>(node, 0);
     }
 
@@ -795,14 +797,14 @@ class Bundle {
     bool storage_only_scope() const noexcept {
         return scope_.storage_only_;
     }
-    template <class T, std::size_t R, class B, bool A>
+    template <class T, std::size_t R, class B, bool A, bool W>
     REGFW_DETAIL_ALWAYS_INLINE auto declare(std::string_view name,
-                                            const RegisterSpec<R, B, A>& spec) {
+                                            const RegisterSpec<R, B, A, W>& spec) {
         return scope_.template reg<T>(name, spec);
     }
-    template <class T, std::size_t R, class B, bool A>
+    template <class T, std::size_t R, class B, bool A, bool W>
     REGFW_DETAIL_ALWAYS_INLINE auto declare_dynamic(std::string_view name,
-                                                    const RegisterSpec<R, B, A>& spec) {
+                                                    const RegisterSpec<R, B, A, W>& spec) {
         return scope_.template reg<T>(name, spec, true);
     }
     template <class B>

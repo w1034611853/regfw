@@ -339,24 +339,53 @@ struct EntityState;
 struct RegViewLayout;
 enum class EventKind { ReadComplete, Write };
 
+template <class F>
+void invoke_empty_frame_event(void* target, RegData, const ScalarAccessFrame&) {
+    std::invoke(*static_cast<F*>(target));
+}
+template <class F>
+void invoke_common_frame_event(void* target, RegData, const ScalarAccessFrame& frame) {
+    frame.with_info([target](const RegAccessInfo& i) {
+        (*static_cast<F*>(target))(i);
+    });
+}
+template <class Info, class F>
+void invoke_info_frame_event(void* target, RegData, const ScalarAccessFrame& frame) {
+    frame.with_info([target](const RegAccessInfo& i) {
+        std::invoke(*static_cast<F*>(target), Info(i, TrustedAccessTag{}));
+    });
+}
 template <class T, class Info, class F>
-void invoke_frame_event(void* target, RegData value, const ScalarAccessFrame& frame) {
-    if constexpr (!CommonInfoCallable<F>::value && !std::is_invocable_v<F&, T, const Info&> &&
-                  !std::is_invocable_v<F&, const Info&>) {
-        std::invoke(*static_cast<F*>(target));
-    } else {
-        frame.with_info([&](const RegAccessInfo& i) {
-            auto& f = *static_cast<F*>(target);
-            if constexpr (CommonInfoCallable<F>::value)
-                f(i);
-            else if constexpr (std::is_invocable_v<F&, T, const Info&>)
-                std::invoke(f, value_from_data<T>(value), Info(i, TrustedAccessTag{}));
-            else if constexpr (std::is_invocable_v<F&, const Info&>)
-                std::invoke(f, Info(i, TrustedAccessTag{}));
-            else
-                std::invoke(f);
-        });
-    }
+void invoke_value_frame_event(void* target, RegData value, const ScalarAccessFrame& frame) {
+    frame.with_info([target, value](const RegAccessInfo& i) {
+        std::invoke(*static_cast<F*>(target),
+                    value_from_data<T>(value),
+                    Info(i, TrustedAccessTag{}));
+    });
+}
+template <class R>
+struct OptionalResult : std::false_type {};
+template <class V>
+struct OptionalResult<std::optional<V>> : std::true_type {};
+template <class DataType, class F, class... A>
+DataType invoke_read_result(DataType original, F& call, A&&... args) {
+    using R = std::remove_cvref_t<std::invoke_result_t<F&, A...>>;
+    if constexpr (std::is_void_v<R> || std::same_as<R, std::nullopt_t>) {
+        std::invoke(call, std::forward<A>(args)...);
+        return original;
+    } else if constexpr (OptionalResult<R>::value) {
+        auto result = std::invoke(call, std::forward<A>(args)...);
+        return result ? DataType(to_bits(*result)) : original;
+    } else
+        return DataType(to_bits(std::invoke(call, std::forward<A>(args)...)));
+}
+template <class F>
+RegData invoke_empty_source(void* target, RegData value, const RegAccessInfo&) {
+    return invoke_read_result(value, *static_cast<F*>(target));
+}
+template <class F>
+RegData invoke_empty_source_frame(void* target, RegData value, const ScalarAccessFrame&) {
+    return invoke_read_result(value, *static_cast<F*>(target));
 }
 
 class ScalarReadSource final : public CallbackStorage {
@@ -467,23 +496,10 @@ class RegView final
     }
 
     template <class R>
-    struct OptionalResult : std::false_type {};
-    template <class V>
-    struct OptionalResult<std::optional<V>> : std::true_type {};
+    using OptionalResult = detail::OptionalResult<R>;
     template <class F, class... A>
     static DataType read_result(DataType original, F& call, A&&... args) {
-        using R = std::remove_cvref_t<std::invoke_result_t<F&, A...>>;
-        if constexpr (std::is_void_v<R>) {
-            std::invoke(call, std::forward<A>(args)...);
-            return original;
-        } else if constexpr (std::same_as<R, std::nullopt_t>) {
-            std::invoke(call, std::forward<A>(args)...);
-            return original;
-        } else if constexpr (OptionalResult<R>::value) {
-            auto result = std::invoke(call, std::forward<A>(args)...);
-            return result ? DataType(detail::to_bits(*result)) : original;
-        } else
-            return DataType(detail::to_bits(std::invoke(call, std::forward<A>(args)...)));
+        return detail::invoke_read_result(original, call, std::forward<A>(args)...);
     }
     template <bool Trusted, class F>
     static DataType source_call(F& f, DataType value, const RegAccessInfo& info) {
@@ -515,6 +531,13 @@ class RegView final
                 [f = std::move(f)](DataType value, const RegAccessInfo& info) mutable {
                     return source_call<false>(f, value, info);
                 });
+        } else if constexpr (!detail::CommonInfoCallable<F>::value &&
+                             !std::is_invocable_v<F&, T, const InfoType&> &&
+                             !std::is_invocable_v<F&, const InfoType&> && std::is_invocable_v<F&>) {
+            return detail::bind_callback<detail::ScalarReadSource>(
+                std::move(f),
+                &detail::invoke_empty_source<F>,
+                &detail::invoke_empty_source_frame<F>);
         } else {
             return detail::bind_callback<detail::ScalarReadSource>(
                 std::move(f),
@@ -522,35 +545,35 @@ class RegView final
                     return source_call<false>(*static_cast<F*>(target), value, info);
                 },
                 [](void* target, RegData value, const detail::ScalarAccessFrame& frame) {
-                    auto& callable = *static_cast<F*>(target);
-                    if constexpr (!detail::CommonInfoCallable<F>::value &&
-                                  !std::is_invocable_v<F&, T, const InfoType&> &&
-                                  !std::is_invocable_v<F&, const InfoType&>) {
-                        return read_result(value, callable);
-                    } else {
-                        return frame.with_info([&](const RegAccessInfo& i) {
-                            return source_call<true>(callable, value, i);
-                        });
-                    }
+                    return frame.with_info([&](const RegAccessInfo& i) {
+                        return source_call<true>(*static_cast<F*>(target), value, i);
+                    });
                 });
         }
     }
     template <class F>
     static std::shared_ptr<const detail::EventCallback> event_adapter(F f) {
-        detail::EventCallback::FrameInvoke frame = nullptr;
-        if constexpr (!detail::wide_value_v<T>)
-            frame = &detail::invoke_frame_event<T, InfoType, F>;
-        detail::EventCallback::Invoke invoke;
-        if constexpr (detail::CommonInfoCallable<F>::value)
+        detail::EventCallback::Invoke invoke{};
+        detail::EventCallback::FrameInvoke frame{};
+        if constexpr (detail::CommonInfoCallable<F>::value) {
             invoke = &detail::invoke_common_event<F>;
-        else if constexpr (std::is_invocable_v<F&, T, const InfoType&>)
+            if constexpr (!detail::wide_value_v<T>)
+                frame = &detail::invoke_common_frame_event<F>;
+        } else if constexpr (std::is_invocable_v<F&, T, const InfoType&>) {
             invoke = &detail::invoke_value_event<T, InfoType, F>;
-        else if constexpr (std::is_invocable_v<F&, const InfoType&>)
+            if constexpr (!detail::wide_value_v<T>)
+                frame = &detail::invoke_value_frame_event<T, InfoType, F>;
+        } else if constexpr (std::is_invocable_v<F&, const InfoType&>) {
             invoke = &detail::invoke_info_event<InfoType, F>;
-        else if constexpr (std::is_invocable_v<F&>)
+            if constexpr (!detail::wide_value_v<T>)
+                frame = &detail::invoke_info_frame_event<InfoType, F>;
+        } else if constexpr (std::is_invocable_v<F&>) {
             invoke = &detail::invoke_empty_event<F>;
-        else
+            if constexpr (!detail::wide_value_v<T>)
+                frame = &detail::invoke_empty_frame_event<F>;
+        } else {
             static_assert(sizeof(F) == 0, "callback must accept (value,info), (info), or ()");
+        }
         return detail::bind_callback<detail::EventCallback>(std::move(f), invoke, frame);
     }
 
@@ -1098,27 +1121,33 @@ class RegisterMap {
                       std::string name,
                       const detail::RegisterConfig& spec,
                       const detail::StorageType& type,
+                      const void* token,
                       std::optional<std::uint32_t> instance,
                       std::optional<ResetScope> default_scope = {},
                       bool storage_only = false);
-    template <bool Wide, std::size_t R, class B, bool A>
+    template <bool Wide, std::size_t R, class B, bool A, bool W>
     REGFW_DETAIL_NOINLINE Node* create_spec(std::uint64_t address,
                                             std::string name,
-                                            const RegisterSpec<R, B, A>& spec,
+                                            const RegisterSpec<R, B, A, W>& spec,
                                             const detail::StorageType& type,
+                                            const void* token,
                                             std::optional<std::uint32_t> instance) {
         return create_node(
-            address, std::move(name), detail::register_config<Wide>(spec), type, instance);
+            address, std::move(name), detail::register_config<Wide>(spec), type, token, instance);
     }
 
   public:
-    template <class T, std::size_t R, class B, bool A>
+    template <class T, std::size_t R, class B, bool A, bool W>
     REGFW_DETAIL_INIT_CTOR auto create_reg(std::uint64_t address,
                                            std::string name,
-                                           const RegisterSpec<R, B, A>& spec,
+                                           const RegisterSpec<R, B, A, W>& spec,
                                            std::optional<std::uint32_t> instance = {}) {
-        auto* node = create_spec<detail::wide_value_v<T>>(
-            address, std::move(name), spec, detail::storage_type<T>, instance);
+        auto* node = create_spec<detail::wide_value_v<T>>(address,
+                                                          std::move(name),
+                                                          spec,
+                                                          detail::storage_type_for<T>(),
+                                                          &detail::value_type_token<T>,
+                                                          instance);
         return RegView<T, R, !A>(node, 0);
     }
     template <class T>

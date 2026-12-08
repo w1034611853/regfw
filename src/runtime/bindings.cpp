@@ -21,12 +21,21 @@ RegisterMap::configure_node(std::string name,
     n->builtin = spec.builtin;
     n->custom_behavior = spec.scalar_factory || spec.wide_factory;
     n->declared_array = spec.is_array;
-    n->writable_mask = spec.writable_mask->low_u64() & n->value_mask();
-    n->reset_value = spec.reset_value->low_u64() & n->value_mask();
+    const auto writable_raw =
+        spec.writable_mask_wide ? spec.writable_mask_wide->low_u64() : spec.mask_scalar;
+    const auto reset_raw = spec.reset_wide ? spec.reset_wide->low_u64() : spec.reset_scalar;
+    n->writable_mask = writable_raw & n->value_mask();
+    n->reset_value = reset_raw & n->value_mask();
     if (value_size > 8) {
         n->wide = std::make_unique<detail::WideNodeData>();
-        n->wide->wide_writable_mask = *spec.writable_mask & n->wide_mask();
-        n->wide->wide_reset_value = *spec.reset_value & n->wide_mask();
+        const WideRegData wide_mask =
+            spec.writable_mask_wide
+                ? WideRegData(*spec.writable_mask_wide)
+                : (spec.all_mask ? ~WideRegData{} : WideRegData(spec.mask_scalar));
+        const WideRegData wide_reset =
+            spec.reset_wide ? WideRegData(*spec.reset_wide) : WideRegData(spec.reset_scalar);
+        n->wide->wide_writable_mask = wide_mask & n->wide_mask();
+        n->wide->wide_reset_value = wide_reset & n->wide_mask();
         if (spec.wide_factory)
             n->wide->wide_behavior = spec.wide_factory(spec.custom_behavior);
     } else if (spec.scalar_factory)
@@ -59,6 +68,7 @@ RegisterMap::Node* RegisterMap::create_node(std::uint64_t address,
                                             std::string name,
                                             const detail::RegisterConfig& spec,
                                             const detail::StorageType& type,
+                                            const void* token,
                                             std::optional<std::uint32_t> instance,
                                             std::optional<ResetScope> default_scope,
                                             bool storage_only) {
@@ -74,7 +84,7 @@ RegisterMap::Node* RegisterMap::create_node(std::uint64_t address,
     auto initial = spec.initial_reset
                        ? (n->is_wide() ? n->wide->wide_reset_value : WideRegData(n->reset_value))
                        : WideRegData{};
-    n->values = detail::make_storage(type, count, initial);
+    n->values = detail::make_storage(type, token, count, initial);
     n->scalar_data = n->values->scalar_bytes();
     n->scalar_stride = type.bytes;
     n->direct_wide_storage = type.direct_wide;

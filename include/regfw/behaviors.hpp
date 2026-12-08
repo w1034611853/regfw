@@ -226,17 +226,29 @@ class RegInitValue {
 };
 } // namespace detail
 
-template <std::size_t R = 1, class B = Access, bool IsArray = false>
+template <std::size_t R = 1,
+          class B = Access,
+          bool IsArray = false,
+          bool WideInit = false>
 struct RegisterSpec {
     static_assert(R >= 1 && R <= MAX_REG_DIMS, "register rank must be 1..MAX_REG_DIMS");
     static_assert(IsArray || R == 1, "multidimensional storage requires array declaration");
-    template <std::size_t, class, bool>
+    template <std::size_t, class, bool, bool>
     friend struct RegisterSpec;
     static constexpr bool is_array = IsArray;
     static constexpr std::size_t rank = R;
+    using InitValue = std::conditional_t<WideInit, detail::RegInitValue, RegData>;
+    static constexpr InitValue default_mask() {
+        if constexpr (WideInit)
+            return detail::RegInitValue::all();
+        else
+            return ~RegData{};
+    }
     std::source_location location{};
     std::uint64_t offset{};
-    detail::RegInitValue reset_value{}, writable_mask = detail::RegInitValue::all();
+    InitValue reset_value{};
+    InitValue writable_mask = default_mask();
+    bool explicit_mask{};
     B behavior{};
     std::array<std::size_t, R> dimensions{};
     std::array<std::uint64_t, R> stride_bytes{};
@@ -255,14 +267,36 @@ struct RegisterSpec {
         : location(at), offset(address) {
         dimensions.fill(1);
     }
-    constexpr auto reset(detail::RegInitValue v) const {
+    template <std::integral U>
+    constexpr auto reset(U v) const {
+        if constexpr (std::is_signed_v<U>)
+            if (v < 0)
+                throw std::out_of_range("negative wide unsigned value");
         auto s = *this;
-        s.reset_value = v;
+        s.reset_value = InitValue(static_cast<RegData>(v));
         return s;
     }
-    constexpr auto mask(detail::RegInitValue v) const {
+    template <unsigned Bits>
+    constexpr auto reset(const WideUInt<Bits>& v) const {
+        auto s = copy_shape<R, B, IsArray, true>();
+        s.reset_value = detail::RegInitValue(v);
+        return s;
+    }
+    template <std::integral U>
+    constexpr auto mask(U v) const {
+        if constexpr (std::is_signed_v<U>)
+            if (v < 0)
+                throw std::out_of_range("negative wide unsigned value");
         auto s = *this;
-        s.writable_mask = v;
+        s.writable_mask = InitValue(static_cast<RegData>(v));
+        s.explicit_mask = true;
+        return s;
+    }
+    template <unsigned Bits>
+    constexpr auto mask(const WideUInt<Bits>& v) const {
+        auto s = copy_shape<R, B, IsArray, true>();
+        s.writable_mask = detail::RegInitValue(v);
+        s.explicit_mask = true;
         return s;
     }
     template <class U>
@@ -326,11 +360,18 @@ struct RegisterSpec {
     }
 
   private:
-    template <std::size_t N, class U, bool A = IsArray>
-    constexpr RegisterSpec<N, U, A> copy_shape() const {
-        RegisterSpec<N, U, A> s(offset, location);
-        s.reset_value = reset_value;
-        s.writable_mask = writable_mask;
+    template <std::size_t N, class U, bool A = IsArray, bool W = WideInit>
+    constexpr RegisterSpec<N, U, A, W> copy_shape() const {
+        RegisterSpec<N, U, A, W> s(offset, location);
+        if constexpr (W == WideInit) {
+            s.reset_value = reset_value;
+            s.writable_mask = writable_mask;
+        } else {
+            s.reset_value = detail::RegInitValue(reset_value);
+            s.writable_mask = explicit_mask ? detail::RegInitValue(writable_mask)
+                                            : detail::RegInitValue::all();
+        }
+        s.explicit_mask = explicit_mask;
         if constexpr (std::same_as<U, B>)
             s.behavior = behavior;
         if constexpr (N == R) {
@@ -357,7 +398,9 @@ constexpr auto at(std::uint64_t address,
 namespace detail {
 struct RegisterConfig {
     std::uint64_t offset;
-    const RegInitValue *reset_value, *writable_mask;
+    RegData reset_scalar{}, mask_scalar{~RegData{}};
+    bool all_mask{true};
+    const RegInitValue *reset_wide{}, *writable_mask_wide{};
     std::span<const std::size_t> dimensions;
     std::span<const std::uint64_t> stride_bytes;
     ResetDomains domains;
@@ -376,11 +419,14 @@ struct RegisterConfig {
     WideFieldBehavior (*wide_factory)(const void*){};
     std::source_location location{};
 };
-template <bool Wide, std::size_t R, class B, bool A>
-RegisterConfig register_config(const RegisterSpec<R, B, A>& s) {
+template <bool Wide, std::size_t R, class B, bool A, bool W>
+RegisterConfig register_config(const RegisterSpec<R, B, A, W>& s) {
     RegisterConfig out{s.offset,
-                       &s.reset_value,
-                       &s.writable_mask,
+                       0,
+                       ~RegData{},
+                       true,
+                       nullptr,
+                       nullptr,
                        s.dimensions,
                        s.stride_bytes,
                        s.domains,
@@ -394,6 +440,14 @@ RegisterConfig register_config(const RegisterSpec<R, B, A>& s) {
                        s.order,
                        s.initial_reset,
                        A};
+    if constexpr (W) {
+        out.reset_wide = &s.reset_value;
+        out.writable_mask_wide = &s.writable_mask;
+    } else {
+        out.reset_scalar = s.reset_value;
+        out.mask_scalar = s.writable_mask;
+        out.all_mask = !s.explicit_mask;
+    }
     out.location = s.location;
     if constexpr (std::same_as<B, Access>)
         out.builtin = s.behavior;
@@ -416,8 +470,8 @@ struct PhysicalRegisterAddress {
     unsigned rank{1};
     std::array<std::size_t, MAX_REG_DIMS> dimensions{};
     std::array<std::uint64_t, MAX_REG_DIMS> stride_bytes{};
-    template <std::size_t R, class B, bool A>
-    constexpr explicit PhysicalRegisterAddress(const RegisterSpec<R, B, A>& s)
+    template <std::size_t R, class B, bool A, bool W>
+    constexpr explicit PhysicalRegisterAddress(const RegisterSpec<R, B, A, W>& s)
         : base_offset(s.offset), rank(R) {
         for (std::size_t i = 0; i < R; ++i) {
             dimensions[i] = s.dimensions[i];

@@ -1,6 +1,6 @@
 #pragma once
 #include "dsl.hpp"
-#include <ranges>
+#include <iterator>
 #include <utility>
 namespace reg {
 struct RegDumpFieldValue {
@@ -81,7 +81,11 @@ class RegDump {
             push(r.at_element(i));
         return *this;
     }
-    template <class R, std::ranges::input_range I>
+    template <class R, class I>
+        requires requires(I&& indices) {
+            std::begin(indices);
+            std::end(indices);
+        }
     RegDump& push_range(const R& r, I&& indices) {
         for (auto i : indices)
             push(r.at_element(static_cast<std::size_t>(i)));

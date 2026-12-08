@@ -1,6 +1,5 @@
 #pragma once
 #include "value.hpp"
-#include <algorithm>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -9,11 +8,11 @@
 #include <span>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace reg {
 namespace detail {
-struct FormulaBuild;
 struct MappedAccessFrame;
 } // namespace detail
 inline constexpr unsigned REGISTER_CALLBACK_API_VERSION = 4;
@@ -453,7 +452,8 @@ struct RegAccessFieldSet {
     RegAccessFieldSet(const RegAccessFieldSet& other) : size(other.size) {
         if (size) {
             entries.activate();
-            std::copy_n(other.entries.values, size, entries.values);
+            for (std::size_t i = 0; i < size; ++i)
+                entries.values[i] = other.entries.values[i];
         }
     }
     RegAccessFieldSet& operator=(const RegAccessFieldSet& other) {
@@ -507,7 +507,6 @@ inline constexpr AccessRoute AccessRoute::ALIAS{AccessRouteKind::Alias, 0};
 enum class DeniedAccessAction { Ignore, Error };
 struct AliasAccessPolicy {
     friend class detail::ViewCompiler;
-    friend struct detail::FormulaBuild;
     friend class RegisterMap;
     friend class detail::FormulaInstaller;
     bool allow_read{true}, allow_write{true};

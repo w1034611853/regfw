@@ -1,4 +1,5 @@
 #include <regfw/storage.hpp>
+#include <algorithm>
 #include <cstring>
 #include <new>
 namespace reg::detail {
@@ -183,7 +184,7 @@ class NativeStorage final : public ValueStorage {
     }
 };
 std::unique_ptr<ValueStorage>
-make_storage(const StorageType& type, std::size_t count, WideRegData initial) {
+make_storage(const StorageType& type, const void* token, std::size_t count, WideRegData initial) {
     if (type.custom_factory)
         return type.custom_factory(count, initial);
     if (count > SIZE_MAX / type.bytes)
@@ -193,7 +194,7 @@ make_storage(const StorageType& type, std::size_t count, WideRegData initial) {
                                            type.alignment,
                                            type.bits,
                                            type.word_bytes,
-                                           type.token,
+                                           token,
                                            type.construct,
                                            initial,
                                            type.wide_pointer);

@@ -16,7 +16,6 @@
 // Element tables are per declaration shape, never per MMIO word, and are
 // shared by every mount of that shape.
 #include "static_plan.hpp"
-#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -162,7 +161,8 @@ constexpr std::uint64_t formula_floor_offset(const FormulaArraySpec& array, std:
             return 0;
         case FormulaDecodeKind::Dense: {
             const auto slot = bound / array.occupied;
-            return std::min<std::uint64_t>(slot, array.count - 1) * array.occupied;
+            const auto max_slot = static_cast<std::uint64_t>(array.count - 1);
+            return (slot < max_slot ? slot : max_slot) * array.occupied;
         }
         case FormulaDecodeKind::Table: {
             const auto& records = array.sparse;
@@ -183,8 +183,9 @@ constexpr std::uint64_t formula_floor_offset(const FormulaArraySpec& array, std:
     for (std::size_t d = array.rank; d-- > 0;) {
         if (array.extents_asc[d] < 2)
             continue;
-        const auto digit =
-            std::min<std::uint64_t>(bound / array.strides_asc[d], array.extents_asc[d] - 1);
+        const auto raw_digit = bound / array.strides_asc[d];
+        const auto max_digit = static_cast<std::uint64_t>(array.extents_asc[d] - 1);
+        const auto digit = raw_digit < max_digit ? raw_digit : max_digit;
         offset += digit * array.strides_asc[d];
         bound -= digit * array.strides_asc[d];
     }

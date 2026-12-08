@@ -1,5 +1,4 @@
 #pragma once
-#include <algorithm>
 #include <array>
 #include <compare>
 #include <concepts>
@@ -285,7 +284,7 @@ class WideUInt {
         std::string s;
         for (unsigned remaining = (Bits + 3) / 4; remaining != 0; --remaining) {
             const unsigned shift = (remaining - 1) * 4;
-            const unsigned width = std::min(4u, Bits - shift);
+            const unsigned width = (Bits - shift) < 4u ? (Bits - shift) : 4u;
             const auto digit = (words_[shift / 64] >> (shift % 64)) & ((1u << width) - 1);
             if (padded || !s.empty() || digit || remaining == 1)
                 s += digits[digit];
