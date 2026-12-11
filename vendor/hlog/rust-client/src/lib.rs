@@ -13,12 +13,18 @@ pub use function_name::named;
 pub type LogResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub type SharedLogger = Arc<ModuleLogger>;
 
+/// Unsigned groups in native byte order; buffers and offsets remain byte-based.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HexdumpFormat { U8 = 1, U16 = 2, U32 = 4, U64 = 8 }
+
 const ABI_VERSION: u32 = 3;
 const HLOG_OK: i32 = 0;
 const HLOG_ERR_INVALID_ARGUMENT: i32 = -1;
 const HLOG_ERR_INTERNAL: i32 = -2;
 const HLOG_QUERY_PARAM_REQUIRED: u32 = 1 << 0;
 const HLOG_QUERY_PARAM_REPEATABLE: u32 = 1 << 1;
+#[allow(dead_code)] // declared by upstream 3.2.1, not referenced by its client
 const DEFAULT_LOGGER_NAME: &str = "__default__";
 const DEFAULT_ROTATION_SIZE: u64 = 100 * 1024 * 1024;
 const DEFAULT_MAX_FILES: u32 = 10;
@@ -165,6 +171,18 @@ mod ffi {
             data: *const u8,
             data_len: usize,
         ) -> i32;
+        pub fn hlog_hexdump_ex(
+            logger: *const HLogLogger, level: u32,
+            function: *const u8, function_len: usize,
+            file: *const u8, file_len: usize, line: u32,
+            data: *const u8, data_len: usize, format: u32,
+        ) -> i32;
+        pub fn hlog_console_hexdump_ex(
+            logger: *const HLogLogger, level: u32,
+            function: *const u8, function_len: usize,
+            file: *const u8, file_len: usize, line: u32,
+            data: *const u8, data_len: usize, format: u32,
+        ) -> i32;
 
         pub fn hlog_logger_set_level(logger: *mut HLogLogger, level: u32) -> i32;
         pub fn hlog_set_default_level(level: u32) -> i32;
@@ -262,6 +280,17 @@ macro_rules! lconsole_critical {
 
 #[macro_export]
 macro_rules! lconsole_hexdump {
+    ($logger:expr, $level:expr, $format:expr, $data:expr) => {{
+        let hlog_logger_value = &$logger;
+        let hlog_level_value = $level;
+        if hlog_level_value != $crate::LogLevel::Off {
+            let hlog_data_value = &$data;
+            let hlog_bytes: &[u8] = hlog_data_value.as_ref();
+            hlog_logger_value.hexdump_format_context(
+                hlog_level_value, $format, function_name!(), file!(), line!(), hlog_bytes, true,
+            );
+        }
+    }};
     ($logger:expr, $level:expr, $data:expr) => {{
         let hlog_logger_value = &$logger;
         let hlog_level_value = $level;
@@ -902,6 +931,24 @@ impl ModuleLogger {
         self.hexdump_context(level, "", "", 0, data);
     }
 
+    pub fn hexdump_format(&self, level: LogLevel, format: HexdumpFormat, data: &[u8]) {
+        self.hexdump_format_context(level, format, "", "", 0, data, false);
+    }
+
+    #[doc(hidden)]
+    pub fn hexdump_format_context(
+        &self, level: LogLevel, format: HexdumpFormat, function: &str,
+        file: &str, line: u32, data: &[u8], console_only: bool,
+    ) {
+        if level == LogLevel::Off || (!console_only && !self.should_log(level)) { return; }
+        let write = if console_only { ffi::hlog_console_hexdump_ex } else { ffi::hlog_hexdump_ex };
+        let _ = check_rc(unsafe { write(
+            self.handle.as_ptr(), level as u32,
+            function.as_ptr(), function.len(), file.as_ptr(), file.len(), line,
+            data.as_ptr(), data.len(), format as u32,
+        ) });
+    }
+
     /// Console only: bypasses file levels and mirroring. Formatting can panic
     /// in user Display implementations, just like the ordinary logging macros.
     #[doc(hidden)]
@@ -1511,13 +1558,25 @@ macro_rules! lcritical {
 
 #[macro_export]
 macro_rules! lhexdump {
+    ($logger:expr, $level:expr, $format:expr, $data:expr) => {{
+        let hlog_logger_value = &$logger;
+        let hlog_level_value = $level;
+        if hlog_logger_value.should_log(hlog_level_value) {
+            let hlog_data_value = &$data;
+            let hlog_bytes: &[u8] = hlog_data_value.as_ref();
+            hlog_logger_value.hexdump_format_context(
+                hlog_level_value, $format, function_name!(), file!(), line!(), hlog_bytes, false,
+            );
+        }
+    }};
     ($logger:expr, $level:expr, $data:expr) => {{
         let hlog_logger_value = &$logger;
-        if hlog_logger_value.should_log($level) {
+        let hlog_level_value = $level;
+        if hlog_logger_value.should_log(hlog_level_value) {
             let hlog_data_value = &$data;
             let hlog_bytes: &[u8] = hlog_data_value.as_ref();
             hlog_logger_value.hexdump_context(
-                $level,
+                hlog_level_value,
                 function_name!(),
                 file!(),
                 line!(),
@@ -1525,6 +1584,126 @@ macro_rules! lhexdump {
             );
         }
     }};
+}
+
+#[macro_export]
+macro_rules! lhexdump_trace {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lhexdump!($logger, $crate::LogLevel::Trace, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lhexdump!($crate::default_logger(), $crate::LogLevel::Trace, $format, $data)
+    };
+}
+
+#[macro_export]
+macro_rules! lhexdump_debug {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lhexdump!($logger, $crate::LogLevel::Debug, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lhexdump!($crate::default_logger(), $crate::LogLevel::Debug, $format, $data)
+    };
+}
+
+#[macro_export]
+macro_rules! lhexdump_info {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lhexdump!($logger, $crate::LogLevel::Info, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lhexdump!($crate::default_logger(), $crate::LogLevel::Info, $format, $data)
+    };
+}
+
+#[macro_export]
+macro_rules! lhexdump_warn {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lhexdump!($logger, $crate::LogLevel::Warn, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lhexdump!($crate::default_logger(), $crate::LogLevel::Warn, $format, $data)
+    };
+}
+
+#[macro_export]
+macro_rules! lhexdump_error {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lhexdump!($logger, $crate::LogLevel::Error, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lhexdump!($crate::default_logger(), $crate::LogLevel::Error, $format, $data)
+    };
+}
+
+#[macro_export]
+macro_rules! lhexdump_critical {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lhexdump!($logger, $crate::LogLevel::Critical, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lhexdump!($crate::default_logger(), $crate::LogLevel::Critical, $format, $data)
+    };
+}
+
+#[macro_export]
+macro_rules! lconsole_hexdump_trace {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($logger, $crate::LogLevel::Trace, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($crate::default_logger(), $crate::LogLevel::Trace, $format, $data)
+    };
+}
+
+#[macro_export]
+macro_rules! lconsole_hexdump_debug {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($logger, $crate::LogLevel::Debug, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($crate::default_logger(), $crate::LogLevel::Debug, $format, $data)
+    };
+}
+
+#[macro_export]
+macro_rules! lconsole_hexdump_info {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($logger, $crate::LogLevel::Info, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($crate::default_logger(), $crate::LogLevel::Info, $format, $data)
+    };
+}
+
+#[macro_export]
+macro_rules! lconsole_hexdump_warn {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($logger, $crate::LogLevel::Warn, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($crate::default_logger(), $crate::LogLevel::Warn, $format, $data)
+    };
+}
+
+#[macro_export]
+macro_rules! lconsole_hexdump_error {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($logger, $crate::LogLevel::Error, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($crate::default_logger(), $crate::LogLevel::Error, $format, $data)
+    };
+}
+
+#[macro_export]
+macro_rules! lconsole_hexdump_critical {
+    ($logger:expr, $format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($logger, $crate::LogLevel::Critical, $format, $data)
+    };
+    ($format:expr, $data:expr) => {
+        $crate::lconsole_hexdump!($crate::default_logger(), $crate::LogLevel::Critical, $format, $data)
+    };
 }
 
 #[macro_export]

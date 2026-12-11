@@ -29,6 +29,8 @@ use spdlog::{
 
 mod console;
 use console::console_output;
+mod hexdump;
+use hexdump::{HexdumpFormat, HexdumpRows};
 
 const HLOG_ABI_VERSION: u32 = 3;
 const DEFAULT_LOGGER_NAME: &str = "__default__";
@@ -755,6 +757,7 @@ impl Default for QueryRegistry {
     }
 }
 
+#[derive(Debug)]
 struct ParsedQueryArgs {
     names: Vec<CString>,
     values: Vec<CString>,
@@ -1421,6 +1424,21 @@ impl LogCenter {
         }
     }
 
+    fn write_hexdump(&self, entry: &LoggerEntry, level: LogLevel, function: &str,
+                     data: &[u8], format: HexdumpFormat) {
+        if !entry.should_log(level) { return; }
+        // One record per row supplies the same prefix to every row. Keep the
+        // whole dump serialized with ordinary writers and rotation switches.
+        let _write = self.write_lock.lock().unwrap();
+        for row in HexdumpRows::new(data, format) {
+            entry.write(level, function, &row);
+            let estimated = function.len().saturating_add(row.len()).saturating_add(128) as u64;
+            if let Err(err) = self.maybe_archive_log_batch(estimated) {
+                eprintln!("[hlog] automatic log archive failed: {err}");
+            }
+        }
+    }
+
     fn maybe_archive_log_batch(&self, estimated_bytes: u64) -> Result<(), String> {
         {
             let mut state = self.archive_state.lock().unwrap();
@@ -1911,42 +1929,6 @@ unsafe fn bytes_arg<'a>(
         ));
     }
     Ok(slice::from_raw_parts(ptr, len))
-}
-
-fn format_hexdump(data: &[u8]) -> String {
-    if data.is_empty() {
-        return "<empty>".to_string();
-    }
-
-    let mut output = String::new();
-    for (line_index, chunk) in data.chunks(16).enumerate() {
-        if line_index != 0 {
-            output.push('\n');
-        }
-
-        let offset = line_index * 16;
-        let _ = write!(&mut output, "{offset:08x}  ");
-        for index in 0..16 {
-            if index < chunk.len() {
-                let _ = write!(&mut output, "{:02x} ", chunk[index]);
-            } else {
-                output.push_str("   ");
-            }
-            if index == 7 {
-                output.push(' ');
-            }
-        }
-
-        output.push_str(" |");
-        for &byte in chunk {
-            output.push(if byte.is_ascii_graphic() || byte == b' ' { byte as char } else { '.' });
-        }
-        for _ in chunk.len()..16 {
-            output.push(' ');
-        }
-        output.push('|');
-    }
-    output
 }
 
 fn sanitize_component(name: &str) -> String {
@@ -2707,6 +2689,16 @@ pub extern "C" fn hlog_hexdump(
     data: *const u8,
     data_len: usize,
 ) -> i32 {
+    hlog_hexdump_ex(handle, level, function, function_len, _file, _file_len, _line, data, data_len, 1)
+}
+
+#[no_mangle]
+pub extern "C" fn hlog_hexdump_ex(
+    handle: *const HLogLogger, level: u32,
+    function: *const u8, function_len: usize,
+    _file: *const u8, _file_len: usize, _line: u32,
+    data: *const u8, data_len: usize, unit_bytes: u32,
+) -> i32 {
     ffi_guard_status(|| {
         let entry = unsafe { entry_from_handle(handle)? };
         let level = LogLevel::from_ffi(level).map_err(|e| (HLOG_ERR_INVALID_ARGUMENT, e))?;
@@ -2714,11 +2706,12 @@ pub extern "C" fn hlog_hexdump(
             return Ok(());
         }
 
+        let format = HexdumpFormat::from_ffi(unit_bytes).map_err(|e| (HLOG_ERR_INVALID_ARGUMENT, e))?;
         let function = unsafe { bytes_arg(function, function_len, "function")? };
         let data = unsafe { bytes_arg(data, data_len, "data")? };
         let function = String::from_utf8_lossy(function);
         let center = ensure_center().map_err(|e| (HLOG_ERR_INTERNAL, e))?;
-        center.write(entry, level, &function, &format_hexdump(data));
+        center.write_hexdump(entry, level, &function, data, format);
         Ok(())
     })
 }

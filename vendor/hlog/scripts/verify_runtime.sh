@@ -3,15 +3,32 @@ set -euo pipefail
 
 LIB="${1:-}"
 if [[ -z "${LIB}" ]]; then
-    echo "usage: $0 /path/to/libhlog.so.1" >&2
+    echo "usage: $0 /path/to/libhlog.so.1 or libhlog.1.dylib" >&2
     exit 2
 fi
 
-readelf -d "${LIB}" | grep -E 'SONAME.*libhlog\.so\.1' >/dev/null || {
-    echo "ERROR: expected SONAME libhlog.so.1" >&2
-    exit 1
-}
+# Linux records a SONAME and lists dynamic symbols. macOS has neither readelf
+# nor SONAME: otool reports the install name and nm lists defined externs.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    if command -v otool >/dev/null 2>&1; then
+        otool -D "${LIB}" | grep -E 'libhlog\.1\.dylib$' >/dev/null || {
+            echo "ERROR: expected install name libhlog.1.dylib" >&2
+            exit 1
+        }
+    fi
+    NM="nm -gU"
+else
+    if command -v readelf >/dev/null 2>&1; then
+        readelf -d "${LIB}" | grep -E 'SONAME.*libhlog\.so\.1' >/dev/null || {
+            echo "ERROR: expected SONAME libhlog.so.1" >&2
+            exit 1
+        }
+    fi
+    NM="nm -D --defined-only"
+fi
 
+# macOS symbols carry a leading underscore in the symbol table.
+SYMBOLS="$(${NM} "${LIB}")"
 for sym in \
     hlog_abi_version \
     hlog_init_default \
@@ -30,17 +47,24 @@ for sym in \
     hlog_enabled \
     hlog_write \
     hlog_hexdump \
+    hlog_hexdump_ex \
     hlog_set_console_enabled \
     hlog_console_enabled \
     hlog_console_write \
     hlog_console_hexdump \
+    hlog_console_hexdump_ex \
     hlog_set_module_level \
     hlog_flush; do
-    nm -D --defined-only "${LIB}" | grep -Eq "[[:space:]]${sym}$" || {
+    echo "${SYMBOLS}" | grep -Eq "[[:space:]_]${sym}$" || {
         echo "ERROR: missing exported symbol ${sym}" >&2
         exit 1
     }
 done
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "python3 not found: skipped hlog ABI check: ${LIB}"
+    exit 0
+fi
 
 abi="$({ python3 - "${LIB}" <<'PY'
 import ctypes

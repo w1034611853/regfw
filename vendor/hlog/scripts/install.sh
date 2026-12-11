@@ -40,25 +40,67 @@ if [[ ! "${BUILD_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 RUNTIME_PACKAGE="hlog-runtime"
-SO_NAME="libhlog.so"
-SO_SONAME="libhlog.so.1"
-SO_VERSIONED="libhlog.so.1.0.0"
+
+# Each platform keeps its loader convention. The major version stays 1 while
+# the C ABI stays at 3.
+case "$(uname -s)" in
+    Linux)
+        SO_NAME="libhlog.so"
+        SO_SONAME="libhlog.so.1"
+        SO_VERSIONED="libhlog.so.1.0.0"
+        ;;
+    Darwin)
+        SO_NAME="libhlog.dylib"
+        SO_SONAME="libhlog.1.dylib"
+        SO_VERSIONED="libhlog.1.0.0.dylib"
+        ;;
+    *)
+        echo "ERROR: unsupported platform '$(uname -s)'; expected Linux or Darwin" >&2
+        exit 1
+        ;;
+esac
 
 INCLUDE_SRC="${ROOT_DIR}/include"
 LIB_DST="${PREFIX}/lib"
 INCLUDE_DST="${PREFIX}/include"
 BUILT_SO="${TARGET_DIR}/release/${SO_NAME}"
 
+# GNU realpath -m canonicalizes missing paths. macOS ships the BSD form, which
+# needs an existing directory, so existing directories fall back to cd/pwd.
+canonicalize() {
+    if realpath -m "$1" >/dev/null 2>&1; then
+        realpath -m "$1"
+    else
+        (cd "$1" 2>/dev/null && pwd -P) || printf '%s\n' "$1"
+    fi
+}
+
 # Multiple model crates can notice the same source change and invoke this
 # installer concurrently. Serialize the complete build/install transaction.
 mkdir -p "${TARGET_DIR}"
 LOCK_FILE="${TARGET_DIR}/.hlog-install.lock"
-exec 9>"${LOCK_FILE}"
-flock 9
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"${LOCK_FILE}"
+    flock 9
+else
+    # macOS ships no flock(1). mkdir is atomic, so a lock directory serializes
+    # the same way. A lock older than HLOG_LOCK_STALE_SECONDS belongs to an
+    # installer that died and is reaped instead of blocking forever.
+    LOCK_STALE_MINUTES="$(( ${HLOG_LOCK_STALE_SECONDS:-600} / 60 ))"
+    until mkdir "${LOCK_FILE}.d" 2>/dev/null; do
+        if [[ -n "$(find "${LOCK_FILE}.d" -maxdepth 0 -mmin "+${LOCK_STALE_MINUTES}" 2>/dev/null)" ]]; then
+            rm -rf "${LOCK_FILE}.d"
+            continue
+        fi
+        sleep 1
+    done
+    trap 'rm -rf "${LOCK_FILE}.d"' EXIT
+fi
 
 echo "============================================================"
 echo "Installing hlog"
 echo "============================================================"
+echo "platform      : $(uname -s)"
 echo "root          : ${ROOT_DIR}"
 echo "prefix        : ${PREFIX}"
 echo "cargo target  : ${TARGET_DIR}"
@@ -128,8 +170,9 @@ ln -sfn \
 # ============================================================================
 echo "[3/3] Checking public headers..."
 
-ROOT_REAL="$(realpath -m "${ROOT_DIR}")"
-PREFIX_REAL="$(realpath -m "${PREFIX}")"
+mkdir -p "${PREFIX}"
+ROOT_REAL="$(canonicalize "${ROOT_DIR}")"
+PREFIX_REAL="$(canonicalize "${PREFIX}")"
 
 if [[ "${ROOT_REAL}" != "${PREFIX_REAL}" ]]; then
     mkdir -p "${INCLUDE_DST}"

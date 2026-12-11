@@ -1,8 +1,6 @@
 //! Console-only writes and process-wide mirroring. Neither changes file levels.
 use super::*;
-use std::fmt::Write as _;
 use std::io::IsTerminal;
-use spdlog::prelude::*;
 
 fn level_color(level: Level) -> &'static str {
     match level {
@@ -94,6 +92,12 @@ pub extern "C" fn hlog_console_enabled() -> bool {
 fn write_console(entry: &LoggerEntry, level: LogLevel, function: &str, message: &str)
     -> Result<(), (i32, String)>
 {
+    with_console_emitter(entry, level, |inner| LoggerEntry::emit(inner, level, function, message))
+}
+
+fn with_console_emitter(entry: &LoggerEntry, level: LogLevel, emit: impl FnOnce(&Arc<Logger>))
+    -> Result<(), (i32, String)>
+{
     if level == LogLevel::Off {
         return Ok(());
     }
@@ -109,7 +113,7 @@ fn write_console(entry: &LoggerEntry, level: LogLevel, function: &str, message: 
     // Serialize complete records with mirrored writes and switch changes.
     let center = ensure_center().map_err(|e| (HLOG_ERR_INTERNAL, e))?;
     let _write = center.write_lock.lock().unwrap();
-    LoggerEntry::emit(&inner, level, function, message);
+    emit(&inner);
     Ok(())
 }
 
@@ -136,12 +140,28 @@ pub extern "C" fn hlog_console_hexdump(
     _file: *const u8, _file_len: usize, _line: u32,
     data: *const u8, data_len: usize,
 ) -> i32 {
+    hlog_console_hexdump_ex(handle, level, function, function_len, _file, _file_len, _line, data, data_len, 1)
+}
+
+#[no_mangle]
+pub extern "C" fn hlog_console_hexdump_ex(
+    handle: *const HLogLogger, level: u32,
+    function: *const u8, function_len: usize,
+    _file: *const u8, _file_len: usize, _line: u32,
+    data: *const u8, data_len: usize, unit_bytes: u32,
+) -> i32 {
     ffi_guard_status(|| {
         let entry = unsafe { entry_from_handle(handle)? };
         let level = LogLevel::from_ffi(level).map_err(|e| (HLOG_ERR_INVALID_ARGUMENT, e))?;
         if level == LogLevel::Off { return Ok(()); }
+        let format = HexdumpFormat::from_ffi(unit_bytes).map_err(|e| (HLOG_ERR_INVALID_ARGUMENT, e))?;
         let function = unsafe { bytes_arg(function, function_len, "function")? };
         let data = unsafe { bytes_arg(data, data_len, "data")? };
-        write_console(entry, level, &String::from_utf8_lossy(function), &format_hexdump(data))
+        let function = String::from_utf8_lossy(function);
+        with_console_emitter(entry, level, |inner| {
+            for row in HexdumpRows::new(data, format) {
+                LoggerEntry::emit(inner, level, &function, &row);
+            }
+        })
     })
 }

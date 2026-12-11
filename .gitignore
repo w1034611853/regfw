@@ -1,0 +1,10 @@
+/target
+/vendor/hlog/target
+/vendor/hlog/lib
+# hlog writes its default log relative to the working directory.
+/logs
+/vendor/hlog/rust-client/logs
+/Cargo.lock.bak
+# Editor plugin markers, not part of the project.
+/.v2c
+/.video_agent

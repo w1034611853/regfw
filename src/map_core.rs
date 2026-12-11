@@ -1,0 +1,1278 @@
+//! Map core and the public map and bank (C++ `runtime.hpp`,
+//! `runtime/lifecycle.cpp`, `storage.cpp`, `handles.cpp`, `bindings.cpp`).
+//!
+//! `MapCore` is not generic and never moves: `RegisterMap` owns it in a `Box`.
+//! Typed entry points erase their device context to a raw pointer and call
+//! into it, so the engine is compiled once, not once per device type.
+
+use std::cell::UnsafeCell;
+use std::ffi::c_void;
+use std::marker::PhantomData;
+use std::ptr;
+use std::rc::Rc;
+use std::any::TypeId;
+
+use crate::access_info::{AccessScratch, FieldArray, RegAccessInfo};
+use crate::callback::{
+    condition_callback, coordinate_resolver_callback, identity_resolver_callback, index_resolver_callback, pre_access_callback, try_pre_access_callback,
+    CtxPtr, ConditionCallback, IdentityResolverCallback, IndexResolverCallback, PreAccessCallback,
+};
+use crate::decoder::{entity_mut, AliasEntry, FormulaDecoder};
+use crate::access_info::MappedIndexSite;
+use crate::entity::{
+    AccessGroupPlan, Coordinate, Derivation, EntityArena, EntityState, NodePtr, PlanDerivation, RegDesc, RegView, SingleIndexPlan,
+};
+use crate::entity::{Condition as PlanCondition, Resolver as PlanResolver};
+use crate::types::*;
+use crate::view::{compile_layout, AddressSpace, EntityBundle, install_default_layout};
+
+// hlog 3.2.1 raw-handle API. The logger belongs to the hlog registry and
+// outlives the map; nothing here clones or frees it.
+extern "C" {
+    pub(crate) fn hlog_enabled(logger: *const c_void, level: u32) -> bool;
+    pub(crate) fn hlog_write(
+        logger: *const c_void,
+        level: u32,
+        function: *const u8,
+        function_len: usize,
+        file: *const u8,
+        file_len: usize,
+        line: u32,
+        message: *const u8,
+        message_len: usize,
+    ) -> i32;
+}
+
+/// hlog levels: lower is more verbose.
+pub(crate) const LOG_TRACE: u32 = 0;
+pub(crate) const LOG_DEBUG: u32 = 1;
+pub(crate) const LOG_WARN: u32 = 3;
+pub(crate) const LOG_ERROR: u32 = 4;
+
+// ---------------------------------------------------------------------------
+// Identity families and resolver slots
+// ---------------------------------------------------------------------------
+
+/// One identity family: a range of equally spaced apertures whose instance a
+/// resolver decides.
+pub(crate) struct IdentityWindow {
+    pub base: u64,
+    pub count: u32,
+    pub stride: u64,
+    pub aperture_size: u64,
+    /// Part of each aperture that holds registers.
+    pub region_offset: u64,
+    pub region_size: u64,
+    pub domain: u32,
+    pub mode: IdentityRemapMode,
+    /// Name of the identity family, reported by diagnostics.
+    #[allow(dead_code)]
+    pub name: String,
+    /// Index into `MapCore::identity_slots`.
+    pub resolver: Option<u32>,
+}
+
+impl IdentityWindow {
+    /// Instance and offset inside it for an access lying in this family.
+    /// `hint` is the instance the decoded mount already serves.
+    #[inline(always)]
+    pub(crate) fn matches(&self, address: u64, size: u64, hint: Option<u32>) -> Option<(u32, u64)> {
+        let test = |id: u64| {
+            if id >= self.count as u64 {
+                return None;
+            }
+            let inner = address.checked_sub(self.base + id * self.stride)?;
+            (inner >= self.region_offset && size as u64 <= self.region_offset + self.region_size - inner)
+                .then_some((id as u32, inner))
+        };
+        hint.and_then(|id| test(id as u64)).or_else(|| {
+            let id = address.checked_sub(self.base)? / self.stride;
+            test(id)
+        })
+    }
+}
+
+/// A hook or resolver that a layout requires by key.
+macro_rules! slot {
+    ($name:ident, $callback:ty) => {
+        pub(crate) struct $name {
+            /// Tag type of the key that declared the slot.
+            pub key: FieldKeyId,
+            pub name: &'static str,
+            pub callback: Option<$callback>,
+            /// The layout requires a binding before finish.
+            pub required: bool,
+            /// The device announced a late binding; reported by diagnostics (M1b).
+            #[allow(dead_code)]
+            pub deferred: bool,
+        }
+    };
+}
+
+/// Lookup, clearing and deferral of one slot list.
+macro_rules! slot_bindings {
+    ($has:ident, $clear:ident, $defer:ident, $require:ident, $slots:ident, $slot:ident) => {
+        pub(crate) fn $require(&mut self, slot: u32) {
+            self.$slots[slot as usize].required = true;
+        }
+
+        pub(crate) fn $has(&self, key: FieldKeyId) -> bool {
+            self.$slots.iter().any(|slot| slot.key == key && slot.callback.is_some())
+        }
+
+        pub(crate) fn $clear(&mut self, key: FieldKeyId) {
+            if let Some(slot) = self.$slots.iter_mut().find(|slot| slot.key == key) {
+                slot.callback = None;
+            }
+        }
+
+        /// Creates the slot when it is new and leaves it optional.
+        pub(crate) fn $defer(&mut self, key: FieldKeyId, name: &'static str) {
+            let index = match self.$slots.iter().position(|slot| slot.key == key) {
+                Some(index) => index,
+                None => {
+                    self.$slots.push($slot { key, name, callback: None, required: false, deferred: false });
+                    self.$slots.len() - 1
+                }
+            };
+            self.$slots[index].deferred = true;
+        }
+    };
+}
+
+
+slot!(IdentitySlot, IdentityResolverCallback);
+slot!(IndexSlot, IndexResolverCallback);
+slot!(PreSlot, PreAccessCallback);
+
+/// Hooks of one view and its ancestors, outermost first.
+pub(crate) struct PreChain {
+    pub steps: Vec<(u32, Rc<str>)>,
+}
+
+/// One window of the installed layout, for reports. Only `base`, `size` and
+/// `name` are read so far; the rest is for `diagnostics` (M1b).
+#[allow(dead_code)]
+pub(crate) struct LayoutScope {
+    pub base: u64,
+    pub size: u64,
+    pub name: String,
+    pub instance: Option<u32>,
+    pub parent: Option<usize>,
+    pub reserved: bool,
+    pub mapping: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Map core
+// ---------------------------------------------------------------------------
+
+/// All state of one register map.
+pub(crate) struct MapCore {
+    // Read on the MMIO path.
+    pub(crate) formula: Option<FormulaDecoder>,
+    pub(crate) identities: Vec<IdentityWindow>,
+    /// Global pre-access hook.
+    pub(crate) pre_access: Option<PreAccessCallback>,
+    /// Field buffers of the current generic access.
+    pub(crate) scratch: UnsafeCell<AccessScratch>,
+    /// Wide values of the current access of a wide register.
+    pub(crate) wide: UnsafeCell<WideAccessValues>,
+    pub(crate) logger: *mut c_void,
+    // Configuration; frozen at finish.
+    pub(crate) arena: EntityArena,
+    pub(crate) identity_slots: Vec<IdentitySlot>,
+    pub(crate) index_slots: Vec<IndexSlot>,
+    pub(crate) pre_slots: Vec<PreSlot>,
+    pub(crate) pre_chains: Vec<PreChain>,
+    pub(crate) identity_resolver: Option<IdentityResolverCallback>,
+    pub(crate) warnings: Vec<LayoutWarning>,
+    pub(crate) layout_scopes: Vec<LayoutScope>,
+    pub(crate) compiled_names: Vec<Rc<str>>,
+    pub(crate) rejection_policy: IdentityRejectionPolicy,
+    pub(crate) name_prefix: String,
+    pub(crate) size: u64,
+    pub(crate) default_scope: ResetScope,
+    pub(crate) finalized: bool,
+}
+
+// SAFETY: a map is owned by one device and every entry point runs under the
+// device's BQL, one access at a time. Nothing hands out shared references.
+unsafe impl Send for MapCore {}
+unsafe impl Sync for MapCore {}
+
+impl MapCore {
+    pub(crate) fn new(size: u64, name: impl Into<String>) -> Result<Self, Error> {
+        if size == 0 || size % 4 != 0 {
+            return Err(Error::configuration("invalid map size"));
+        }
+        Ok(Self {
+            formula: None,
+            identities: Vec::new(),
+            pre_access: None,
+            scratch: UnsafeCell::new(AccessScratch::new()),
+            wide: UnsafeCell::new(WideAccessValues::default()),
+            logger: ptr::null_mut(),
+            arena: EntityArena::new(),
+            identity_slots: Vec::new(),
+            index_slots: Vec::new(),
+            pre_slots: Vec::new(),
+            pre_chains: Vec::new(),
+            identity_resolver: None,
+            warnings: Vec::new(),
+            layout_scopes: Vec::new(),
+            compiled_names: Vec::new(),
+            rejection_policy: IdentityRejectionPolicy::AccessError,
+            name_prefix: name.into(),
+            size,
+            default_scope: ResetScope::GLOBAL,
+            finalized: false,
+        })
+    }
+
+    pub(crate) fn mutable_layout(&self) -> Result<(), Error> {
+        if self.finalized {
+            return Err(Error::configuration("register layout is finalized"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn mutable_bindings(&self) -> Result<(), Error> {
+        if self.finalized {
+            return Err(Error::configuration(
+                "callback/resolver bindings are frozen after finish",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn entities(&self) -> impl Iterator<Item = &EntityState> {
+        self.arena.entities()
+    }
+
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = NodePtr> + '_ {
+        self.arena.entities().map(|node| node as *const EntityState as NodePtr)
+    }
+
+    /// Index field buffer of the current access.
+    #[inline(always)]
+    pub(crate) fn index_scratch(&self) -> *mut FieldArray {
+        // SAFETY: one access at a time; the buffer lives as long as the map.
+        unsafe { ptr::addr_of_mut!((*self.scratch.get()).index) }
+    }
+
+    /// Mapped field buffer of the current access.
+    #[inline(always)]
+    pub(crate) fn mapped_scratch(&self) -> *mut FieldArray {
+        // SAFETY: as `index_scratch`.
+        unsafe { ptr::addr_of_mut!((*self.scratch.get()).mapped) }
+    }
+
+    slot_bindings!(has_identity_slot, clear_identity_slot, defer_identity_slot, require_identity_slot, identity_slots, IdentitySlot);
+    slot_bindings!(has_index_slot, clear_index_slot, defer_index_slot, require_index_slot, index_slots, IndexSlot);
+    slot_bindings!(has_pre_slot, clear_pre_slot, defer_pre_slot, require_pre_slot, pre_slots, PreSlot);
+
+    /// Creates or finds the keyed hook slot `key` names.
+    pub(crate) fn pre_access_slot(&mut self, key: FieldKeyId, name: &'static str) -> u32 {
+        let index = self.pre_slots.iter().position(|slot| slot.key == key).unwrap_or_else(|| {
+            self.pre_slots.push(PreSlot {
+                key,
+                name,
+                callback: None,
+                required: false,
+                deferred: false,
+            });
+            self.pre_slots.len() - 1
+        });
+        index as u32
+    }
+
+    /// Adds a hook slot holding its own callback.
+    pub(crate) fn add_pre_access_slot(&mut self, name: &'static str, callback: Option<PreAccessCallback>) -> u32 {
+        self.pre_slots.push(PreSlot {
+            key: TypeId::of::<()>(),
+            name,
+            callback,
+            required: true,
+            deferred: false,
+        });
+        (self.pre_slots.len() - 1) as u32
+    }
+
+    /// Appends one step to a parent's hook chain.
+    pub(crate) fn push_pre_chain(&mut self, parent: Option<u32>, slot: u32, view: String) -> u32 {
+        let mut steps = parent.map_or_else(Vec::new, |parent| self.pre_chains[parent as usize].steps.clone());
+        steps.push((slot, Rc::from(view.as_str())));
+        self.pre_chains.push(PreChain { steps });
+        (self.pre_chains.len() - 1) as u32
+    }
+
+    /// Registers an identity family and, when it names a key, its resolver slot.
+    pub(crate) fn bind_identity_window(&mut self, mut window: IdentityWindow, resolver: Option<(FieldKeyId, &'static str)>) {
+        if let Some((key, name)) = resolver {
+            let slot = self.identity_slot(key, name);
+            self.require_identity_slot(slot);
+            window.resolver = Some(slot);
+        } else if self.identity_resolver.is_none() {
+            self.identity_resolver = Some(identity_resolver_callback(
+                |_: &mut (), request: &IdentityResolveRequest| Ok(request.request_id),
+            ));
+        }
+        self.identities.push(window);
+    }
+
+    /// Creates or finds the keyed identity resolver slot `key` names.
+    pub(crate) fn identity_slot(&mut self, key: FieldKeyId, name: &'static str) -> u32 {
+        let index = self
+            .identity_slots
+            .iter()
+            .position(|slot| slot.key == key)
+            .unwrap_or_else(|| {
+                self.identity_slots.push(IdentitySlot {
+                    key,
+                    name,
+                    callback: None,
+                    required: false,
+                    deferred: false,
+                });
+                self.identity_slots.len() - 1
+            });
+        index as u32
+    }
+
+    /// Creates or finds the keyed index resolver slot `key` names.
+    pub(crate) fn index_slot(&mut self, key: FieldKeyId, name: &'static str) -> u32 {
+        let index = match self.index_slots.iter().position(|slot| slot.key == key) {
+            Some(index) => index,
+            None => {
+                self.index_slots.push(IndexSlot {
+                    key,
+                    name,
+                    callback: None,
+                    required: false,
+                    deferred: false,
+                });
+                self.index_slots.len() - 1
+            }
+        };
+        index as u32
+    }
+
+    /// Fails when the layout refers to a resolver or hook that is not bound.
+    pub(crate) fn validate_resolver_bindings(&self) -> Result<(), Error> {
+        let mut missing: Vec<String> = Vec::new();
+        if self.identities.iter().any(|window| window.resolver.is_none()) && self.identity_resolver.is_none() {
+            missing.push("identity".to_owned());
+        }
+        for slot in self.identity_slots.iter().filter(|slot| slot.required && slot.callback.is_none()) {
+            missing.push(format!("identity:{}", slot.name));
+        }
+        for slot in self.index_slots.iter().filter(|slot| slot.required && slot.callback.is_none()) {
+            missing.push(format!("index:{}", slot.name));
+        }
+        for slot in self.pre_slots.iter().filter(|slot| slot.required && slot.callback.is_none()) {
+            missing.push(format!("pre_access:{}", slot.name));
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        missing.sort();
+        Err(Error::configuration(format!(
+            "unbound resolvers before finish: {}",
+            missing.join(", ")
+        )))
+    }
+
+    pub(crate) fn call_condition(
+        &self,
+        condition: &crate::entity::Condition,
+        ctx: CtxPtr,
+        info: &RegAccessInfo,
+    ) -> Result<bool, Failure> {
+        // SAFETY: the adapter was registered with this thunk and ctx type.
+        unsafe { (condition.callback.call)(condition.callback.get(), ctx, info) }
+            .map_err(|error| Failure::from_error(error))
+    }
+
+    pub(crate) fn resolve_index_slot(
+        &self,
+        slot: u32,
+        ctx: CtxPtr,
+        info: &RegAccessInfo,
+        logical: RegData,
+    ) -> Result<RegData, Failure> {
+        let resolver = self.index_slots[slot as usize]
+            .callback
+            .as_ref()
+            .ok_or_else(|| Failure::new(ErrorKind::Device, "access resolver is not bound"))?;
+        // SAFETY: as `call_condition`.
+        resolver.resolve(ctx, info, logical).map_err(Failure::from_error)
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Configuration, finish and reset
+// ---------------------------------------------------------------------------
+
+impl MapCore {
+    /// Creates the registers of one entity. Either every register exists
+    /// afterwards, or none does.
+    pub(crate) fn instantiate(&mut self, descs: &[RegDesc], instance: Option<u32>) -> Result<Vec<NodePtr>, Error> {
+        self.mutable_layout()?;
+        if self.formula.is_some() {
+            return Err(Error::configuration("register layout is installed"));
+        }
+        let (before, owner) = (self.arena.len(), self as *mut MapCore);
+        let mut nodes = Vec::with_capacity(descs.len());
+        for (added, desc) in descs.iter().enumerate() {
+            let name = if self.name_prefix.is_empty() {
+                desc.name.to_owned()
+            } else {
+                format!("{}.{}", self.name_prefix, desc.name)
+            };
+            let created = EntityState::create(
+                desc,
+                name,
+                instance,
+                self.default_scope,
+                owner,
+                (before + added) as u32,
+                self.size,
+            );
+            match created {
+                Ok(entity) => nodes.push(self.arena.push(entity)),
+                Err(error) => {
+                    self.arena.truncate(before);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(nodes)
+    }
+
+    /// Freezes the layout: installs the default one when no address space was
+    /// applied, validates resolver bindings and classifies every mount.
+    pub(crate) fn finish(&mut self) -> Result<(), Error> {
+        // A failed validation leaves the layout installed: the generic engine
+        // reports the unbound resolver, and the device can bind it and retry.
+        if self.formula.is_none() {
+            install_default_layout(self)?;
+        }
+        self.validate_resolver_bindings()?;
+        if self.finalized {
+            return Ok(());
+        }
+        for node in self.arena.entities_mut() {
+            node.prepare_fast_path();
+        }
+        let mut decoder = self.formula.take().expect("a layout is installed");
+        decoder.prepare_fast_paths(self);
+        self.formula = Some(decoder);
+        self.finalized = true;
+        Ok(())
+    }
+
+    /// Resets the registers selected by `request` and returns their number.
+    pub(crate) fn reset_matching(&self, request: ResetRequest) -> usize {
+        let domain = request.domain();
+        let mut count = 0;
+        for node in self.arena.entities() {
+            if node.reset_domains.contains(domain) && request.matches_scope(node.reset_scope) {
+                node.reset();
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Decodes a byte address into `out`: an unmapped address yields a hole
+    /// whose target is the address itself.
+    pub(crate) fn resolve_static(&self, address: u64, size: u8, out: &mut AliasEntry) -> Result<(), Failure> {
+        *out = AliasEntry::hole(address);
+        if let Some(decoder) = &self.formula {
+            if decoder.decode(address, out).is_some() {
+                let lane = address & 3;
+                if lane >= out.available || size as u64 > out.available - lane {
+                    return Err(Failure::new(ErrorKind::Decode, "access crosses selected view target"));
+                }
+                out.target += lane;
+                out.available -= lane;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public map
+// ---------------------------------------------------------------------------
+
+/// A register map whose callbacks take the device context `Ctx`.
+///
+/// Registers are created up front, placed by views, then frozen with
+/// [`finish`](Self::finish). Every entry point receives the context, so the
+/// map never stores it and the engine is compiled once for all devices.
+pub struct RegisterMap<Ctx: 'static = ()> {
+    core: Box<MapCore>,
+    marker: PhantomData<fn(Ctx)>,
+}
+
+/// A dangling but non-null context for maps without a device.
+#[inline(always)]
+fn no_context() -> CtxPtr {
+    std::ptr::NonNull::<()>::dangling().as_ptr()
+}
+
+impl<Ctx: 'static> RegisterMap<Ctx> {
+    pub fn new(size: u64, name: impl Into<String>) -> Result<Self, Error> {
+        Ok(Self {
+            core: Box::new(MapCore::new(size, name)?),
+            marker: PhantomData,
+        })
+    }
+
+    /// Creates one register and returns a typed view of its elements. `RANK`
+    /// is the number of array dimensions declared by `desc`.
+    pub fn create_reg<T: RegisterValue, const RANK: usize>(
+        &mut self,
+        desc: RegDesc,
+        instance: Option<u32>,
+    ) -> Result<RegView<T, Ctx, RANK>, Error> {
+        if RANK != desc.rank as usize || T::BITS != desc.value_bits as usize {
+            return Err(Error::configuration(format!(
+                "{}: register type does not match its declaration",
+                desc.name
+            )));
+        }
+        let node = self.core.instantiate(&[desc], instance)?[0];
+        // SAFETY: `node` was created for `T` and rank `RANK` above.
+        Ok(unsafe { RegView::from_node(node) })
+    }
+
+    /// Freezes the layout and callback bindings. Without an explicit layout,
+    /// every register is mapped at its own offset.
+    pub fn finish(&mut self) -> Result<(), Error> {
+        self.core.finish()
+    }
+
+    /// Installs an explicit address space in place of the default layout.
+    pub fn apply_layout(&mut self, space: &AddressSpace) -> Result<(), Error> {
+        compile_layout(&mut self.core, space.root(), false)
+    }
+
+    /// Size of the guest address space views are placed in.
+    pub fn size_bytes(&self) -> u64 {
+        self.core.size
+    }
+
+    pub fn name(&self) -> &str {
+        &self.core.name_prefix
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.core.finalized
+    }
+
+    /// Number of registers, counting an array as one.
+    pub fn entity_count(&self) -> usize {
+        self.core.arena.len()
+    }
+
+    /// Names of the registers in creation order.
+    pub fn entity_names(&self) -> Vec<String> {
+        self.core.entities().map(|node| node.name.clone()).collect()
+    }
+
+    /// Warnings produced while validating the layout, such as shadowed registers.
+    pub fn layout_warnings(&self) -> &[LayoutWarning] {
+        &self.core.warnings
+    }
+
+    /// `(views, distinct word tables, view words)` of the installed decoder.
+    pub fn layout_stats(&self) -> (usize, usize, usize) {
+        self.core.formula.as_ref().map_or((0, 0, 0), FormulaDecoder::stats)
+    }
+
+    /// Resets the registers selected by `request`; returns their number.
+    pub fn reset_matching(&self, request: ResetRequest) -> usize {
+        self.core.reset_matching(request)
+    }
+
+    /// Resets every register.
+    pub fn reset_all(&self) -> usize {
+        for node in self.core.entities() {
+            node.reset();
+        }
+        self.core.arena.len()
+    }
+
+    // ---- MMIO ----
+
+    /// Canonical address of an access, without running any register behavior.
+    pub fn resolve_address(&self, address: u64, size: u8) -> Result<u64, Error> {
+        if address >= self.core.size
+            || crate::access::size_bit(size) == 0
+            || address & (size as u64 - 1) != 0
+            || u64::from(size) > self.core.size - address
+        {
+            return Err(Error::new(ErrorKind::Unsupported, "invalid resolve address"));
+        }
+        let mut entry = AliasEntry::hole(address);
+        self.core.resolve_static(address, size, &mut entry).map_err(Failure::into_error)?;
+        Ok(entry.target)
+    }
+
+    /// Reads `size` bytes (1, 2, 4 or 8) at a naturally aligned address.
+    #[inline(always)]
+    pub fn try_mmio_read_sized(&self, ctx: &mut Ctx, address: u64, size: u8) -> RegMmioReadResult {
+        self.core.mmio_read(ctx as *mut Ctx as CtxPtr, address, size)
+    }
+
+    /// Writes `size` bytes (1, 2, 4 or 8) at a naturally aligned address.
+    #[inline(always)]
+    pub fn try_mmio_write_sized(&self, ctx: &mut Ctx, address: u64, value: RegData, size: u8) -> RegMmioWriteResult {
+        self.core.mmio_write(ctx as *mut Ctx as CtxPtr, address, value, size)
+    }
+
+    /// Reads a 32-bit word.
+    #[inline(always)]
+    pub fn mmio_read(&self, ctx: &mut Ctx, address: u64) -> RegData {
+        self.try_mmio_read_sized(ctx, address, 4).value
+    }
+
+    /// Reads `size` bytes.
+    #[inline(always)]
+    pub fn mmio_read_sized(&self, ctx: &mut Ctx, address: u64, size: u8) -> RegData {
+        self.try_mmio_read_sized(ctx, address, size).value
+    }
+
+    /// Writes a 32-bit word.
+    #[inline(always)]
+    pub fn mmio_write(&self, ctx: &mut Ctx, address: u64, value: RegData) -> RegMmioWriteResult {
+        self.try_mmio_write_sized(ctx, address, value, 4)
+    }
+
+    /// Writes `size` bytes.
+    #[inline(always)]
+    pub fn mmio_write_sized(&self, ctx: &mut Ctx, address: u64, value: RegData, size: u8) -> RegMmioWriteResult {
+        self.try_mmio_write_sized(ctx, address, value, size)
+    }
+
+    /// QEMU `memory_region_dispatch_read` adapter: stores the value and
+    /// returns the `MEMTXResult` bits.
+    pub fn qemu_mmio_read(&self, ctx: &mut Ctx, address: u64, data: &mut RegData, size: u8) -> u32 {
+        let result = self.try_mmio_read_sized(ctx, address, size);
+        *data = result.value;
+        result.result.qemu_bits()
+    }
+
+    /// QEMU `memory_region_dispatch_write` adapter: returns the `MEMTXResult` bits.
+    pub fn qemu_mmio_write(&self, ctx: &mut Ctx, address: u64, value: RegData, size: u8) -> u32 {
+        self.try_mmio_write_sized(ctx, address, value, size).result.qemu_bits()
+    }
+
+    // ---- hooks and resolvers ----
+
+    /// Sets the hook that runs before every access of the map.
+    pub fn set_pre_access<F>(&mut self, callback: F) -> Result<(), Error>
+    where
+        F: Fn(&mut Ctx, &RegAccessInfo) + 'static,
+    {
+        self.core.mutable_bindings()?;
+        self.core.pre_access = Some(pre_access_callback(callback));
+        Ok(())
+    }
+
+    /// Sets a hook that may fail; its error ends the access.
+    pub fn try_set_pre_access<F>(&mut self, callback: F) -> Result<(), Error>
+    where
+        F: Fn(&mut Ctx, &RegAccessInfo) -> Result<(), Error> + 'static,
+    {
+        self.core.mutable_bindings()?;
+        self.core.pre_access = Some(try_pre_access_callback(callback));
+        Ok(())
+    }
+
+    pub fn clear_pre_access(&mut self) -> Result<(), Error> {
+        self.core.mutable_bindings()?;
+        self.core.pre_access = None;
+        Ok(())
+    }
+
+    pub fn has_pre_access(&self) -> bool {
+        self.core.pre_access.is_some()
+    }
+
+    /// Sets the resolver of every identity family that names no key. It maps
+    /// the requested instance to the instance that serves the access.
+    pub fn set_identity_resolver<F>(&mut self, resolver: F) -> Result<(), Error>
+    where
+        F: Fn(&mut Ctx, &IdentityResolveRequest) -> Result<u32, Error> + 'static,
+    {
+        self.core.mutable_bindings()?;
+        self.core.identity_resolver = Some(identity_resolver_callback(resolver));
+        Ok(())
+    }
+
+    /// Binds the resolver of the identity families a view declared with `key`.
+    pub fn bind_window_resolver<Tag: 'static, F>(&mut self, key: FieldKey<Tag, u32>, resolver: F) -> Result<(), Error>
+    where
+        F: Fn(&mut Ctx, &IdentityResolveRequest) -> Result<u32, Error> + 'static,
+    {
+        self.core.mutable_bindings()?;
+        let slot = self.core.identity_slot(key.id(), key.name);
+        self.core.identity_slots[slot as usize].callback = Some(identity_resolver_callback(resolver));
+        Ok(())
+    }
+
+    /// Binds the index resolver an access group declared with `key`. The
+    /// resolver sees the full access info.
+    pub fn bind_access_resolver<Tag: 'static, F>(&mut self, key: FieldKey<Tag, u32>, resolver: F) -> Result<(), Error>
+    where
+        F: Fn(&mut Ctx, &RegAccessInfo) -> Result<u32, Error> + 'static,
+    {
+        self.core.mutable_bindings()?;
+        let slot = self.core.index_slot(key.id(), key.name);
+        self.core.index_slots[slot as usize].callback = Some(index_resolver_callback(resolver));
+        Ok(())
+    }
+
+    /// Binds an index resolver that needs only `(identity, logical index)`.
+    /// The fast path calls it without assembling access info.
+    pub fn bind_index_resolver<Tag: 'static, F>(&mut self, key: FieldKey<Tag, u32>, resolver: F) -> Result<(), Error>
+    where
+        F: Fn(&mut Ctx, u32, u32) -> Result<u32, Error> + 'static,
+    {
+        self.core.mutable_bindings()?;
+        let slot = self.core.index_slot(key.id(), key.name);
+        self.core.index_slots[slot as usize].callback = Some(coordinate_resolver_callback(resolver));
+        Ok(())
+    }
+
+    /// Binds the hook a view declared with `key`.
+    pub fn bind_pre_access<Tag: 'static, F>(&mut self, key: PreAccessKey<Tag>, callback: F) -> Result<(), Error>
+    where
+        F: Fn(&mut Ctx, &RegAccessInfo) + 'static,
+    {
+        self.core.mutable_bindings()?;
+        let slot = self.core.pre_access_slot(key.id(), key.name);
+        self.core.pre_slots[slot as usize].callback = Some(pre_access_callback(callback));
+        Ok(())
+    }
+
+    /// Binds a hook that may fail; its error ends the access.
+    pub fn try_bind_pre_access<Tag: 'static, F>(&mut self, key: PreAccessKey<Tag>, callback: F) -> Result<(), Error>
+    where
+        F: Fn(&mut Ctx, &RegAccessInfo) -> Result<(), Error> + 'static,
+    {
+        self.core.mutable_bindings()?;
+        let slot = self.core.pre_access_slot(key.id(), key.name);
+        self.core.pre_slots[slot as usize].callback = Some(try_pre_access_callback(callback));
+        Ok(())
+    }
+
+    /// Removes the resolver of every identity family that names no key.
+    pub fn clear_identity_resolver(&mut self) -> Result<(), Error> {
+        self.core.mutable_bindings()?;
+        self.core.identity_resolver = None;
+        Ok(())
+    }
+
+    /// Whether an identity resolver without key is bound.
+    pub fn has_identity_resolver(&self) -> bool {
+        self.core.identity_resolver.is_some()
+    }
+
+    /// Announces an identity resolver that is bound after the layout exists.
+    pub fn defer_identity_resolver(&mut self) -> Result<(), Error> {
+        self.core.mutable_layout()
+    }
+
+    /// Removes the resolver of the identity families a view declared with `key`.
+    pub fn clear_window_resolver<Tag: 'static>(&mut self, key: FieldKey<Tag, u32>) -> Result<(), Error> {
+        self.core.mutable_bindings()?;
+        self.core.clear_identity_slot(key.id());
+        Ok(())
+    }
+
+    /// Whether the identity families a view declared with `key` have a resolver.
+    pub fn has_window_resolver<Tag: 'static>(&self, key: FieldKey<Tag, u32>) -> bool {
+        self.core.has_identity_slot(key.id())
+    }
+
+    /// Announces an identity resolver that is bound after the layout exists.
+    pub fn defer_window_resolver<Tag: 'static>(&mut self, key: FieldKey<Tag, u32>) -> Result<(), Error> {
+        self.core.mutable_layout()?;
+        self.core.defer_identity_slot(key.id(), key.name);
+        Ok(())
+    }
+
+    /// Removes the index resolver an access group declared with `key`.
+    pub fn clear_access_resolver<Tag: 'static>(&mut self, key: FieldKey<Tag, u32>) -> Result<(), Error> {
+        self.core.mutable_bindings()?;
+        self.core.clear_index_slot(key.id());
+        Ok(())
+    }
+
+    /// Whether the access groups that declared `key` have a resolver.
+    pub fn has_access_resolver<Tag: 'static>(&self, key: FieldKey<Tag, u32>) -> bool {
+        self.core.has_index_slot(key.id())
+    }
+
+    /// Announces an index resolver that is bound after the layout exists.
+    pub fn defer_access_resolver<Tag: 'static>(&mut self, key: FieldKey<Tag, u32>) -> Result<(), Error> {
+        self.core.mutable_layout()?;
+        self.core.defer_index_slot(key.id(), key.name);
+        Ok(())
+    }
+
+    /// Removes the hook a view declared with `key`.
+    pub fn clear_bound_pre_access<Tag: 'static>(&mut self, key: PreAccessKey<Tag>) -> Result<(), Error> {
+        self.core.mutable_bindings()?;
+        self.core.clear_pre_slot(key.id());
+        Ok(())
+    }
+
+    /// Whether the views that declared `key` have a hook.
+    pub fn has_bound_pre_access<Tag: 'static>(&self, key: PreAccessKey<Tag>) -> bool {
+        self.core.has_pre_slot(key.id())
+    }
+
+    /// Announces a hook that is bound after the layout exists.
+    pub fn defer_pre_access<Tag: 'static>(&mut self, key: PreAccessKey<Tag>) -> Result<(), Error> {
+        self.core.mutable_layout()?;
+        self.core.defer_pre_slot(key.id(), key.name);
+        Ok(())
+    }
+
+    /// Attaches a logger; the hlog registry keeps ownership of it.
+    pub fn set_logger(&mut self, logger: &hlog::SharedLogger) {
+        self.core.logger = logger.raw_handle();
+    }
+
+    pub fn clear_logger(&mut self) {
+        self.core.logger = ptr::null_mut();
+    }
+
+    pub fn has_logger(&self) -> bool {
+        !self.core.logger.is_null()
+    }
+
+    /// How a bus access ends when an identity resolver rejects it.
+    pub fn set_identity_rejection_policy(&mut self, policy: IdentityRejectionPolicy) {
+        self.core.rejection_policy = policy;
+    }
+}
+
+/// Maps without a device context take no context argument.
+impl RegisterMap<()> {
+    #[inline(always)]
+    pub fn read(&self, address: u64) -> RegData {
+        self.core.mmio_read(no_context(), address, 4).value
+    }
+
+    #[inline(always)]
+    pub fn read_sized(&self, address: u64, size: u8) -> RegData {
+        self.core.mmio_read(no_context(), address, size).value
+    }
+
+    #[inline(always)]
+    pub fn write(&self, address: u64, value: RegData) -> RegMmioWriteResult {
+        self.core.mmio_write(no_context(), address, value, 4)
+    }
+
+    #[inline(always)]
+    pub fn write_sized(&self, address: u64, value: RegData, size: u8) -> RegMmioWriteResult {
+        self.core.mmio_write(no_context(), address, value, size)
+    }
+
+    pub fn try_read_sized(&self, address: u64, size: u8) -> RegMmioReadResult {
+        self.core.mmio_read(no_context(), address, size)
+    }
+
+    pub fn try_write_sized(&self, address: u64, value: RegData, size: u8) -> RegMmioWriteResult {
+        self.core.mmio_write(no_context(), address, value, size)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bank
+// ---------------------------------------------------------------------------
+
+/// Owned initialization options of a register bank. Constructing a spec does
+/// not modify a map.
+#[derive(Clone, Debug)]
+pub struct RegisterSpaceSpec {
+    /// Size of the guest address space the views are placed in.
+    pub size_bytes: u64,
+    /// Name of the map; it prefixes every register name.
+    pub map_name: String,
+    /// Reset scope of registers that do not state one.
+    pub scope: ResetScope,
+    /// Freeze the layout as soon as the bank is built.
+    pub finalize_on_build: bool,
+}
+
+impl RegisterSpaceSpec {
+    /// A space of `size` bytes.
+    pub const fn new(size: u64) -> Self {
+        Self {
+            size_bytes: size,
+            map_name: String::new(),
+            scope: ResetScope::GLOBAL,
+            finalize_on_build: false,
+        }
+    }
+
+    pub fn name(mut self, value: impl Into<String>) -> Self {
+        self.map_name = value.into();
+        self
+    }
+
+    pub fn reset_scope(mut self, scope: ResetScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    pub fn finalize(mut self) -> Self {
+        self.finalize_on_build = true;
+        self
+    }
+}
+
+/// A register space reaching the top of the 64-bit address space.
+pub const fn space() -> RegisterSpaceSpec {
+    RegisterSpaceSpec::new(u64::MAX & !3)
+}
+
+/// One owner for a map and its typed bundle. The heap state never moves, so
+/// register views stay valid when the bank is moved, and the bundle is always
+/// dropped before the map.
+pub struct RegisterBank<B, Ctx: 'static = ()> {
+    state: Option<Box<BankState<B, Ctx>>>,
+}
+
+struct BankState<B, Ctx: 'static> {
+    regs: B,
+    map: RegisterMap<Ctx>,
+}
+
+impl<B, Ctx: 'static> RegisterBank<B, Ctx> {
+    /// Builds the bundle with `make` inside a fresh map. `make` creates the
+    /// registers and may install views; nothing is frozen yet.
+    pub fn build(
+        spec: RegisterSpaceSpec,
+        make: impl FnOnce(&mut RegisterMap<Ctx>) -> Result<B, Error>,
+    ) -> Result<Self, Error> {
+        let mut map = RegisterMap::<Ctx>::new(spec.size_bytes, spec.map_name)?;
+        map.core.default_scope = spec.scope;
+        let regs = make(&mut map)?;
+        if spec.finalize_on_build {
+            map.finish()?;
+        }
+        Ok(Self {
+            state: Some(Box::new(BankState { regs, map })),
+        })
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.state.is_some()
+    }
+
+    fn state(&self) -> &BankState<B, Ctx> {
+        self.state.as_deref().expect("register bank is initialized")
+    }
+
+    pub fn regs(&self) -> &B {
+        &self.state().regs
+    }
+
+    pub fn map(&self) -> &RegisterMap<Ctx> {
+        &self.state().map
+    }
+
+    pub fn map_mut(&mut self) -> &mut RegisterMap<Ctx> {
+        &mut self.state.as_deref_mut().expect("register bank is initialized").map
+    }
+
+    /// Freezes the layout and callback bindings.
+    pub fn finish(&mut self) -> Result<(), Error> {
+        self.map_mut().finish()
+    }
+
+    /// Drops the bundle and its map.
+    pub fn clear(&mut self) {
+        self.state = None;
+    }
+}
+
+impl<B: EntityBundle, Ctx: 'static> RegisterBank<B, Ctx> {
+    /// Restores the reset value of every register of the bundle.
+    pub fn reset(&self) {
+        self.regs().reset();
+    }
+}
+
+/// Truncates a coordinate to the value type of its field.
+fn narrow<V: RegisterRaw>(coordinate: u32) -> RegData {
+    V::from_reg_data(RegData::from(coordinate)).into_reg_data()
+}
+
+// ---------------------------------------------------------------------------
+// Access groups
+// ---------------------------------------------------------------------------
+
+enum ConditionDecl {
+    IdentityDomain(u32),
+    Callback(ConditionCallback),
+}
+
+enum ResolverDecl {
+    Slot((FieldKeyId, &'static str)),
+    Inline(IndexResolverCallback),
+}
+
+/// One derivation of the element index of an access group. Build it with
+/// [`map_index`].
+pub struct DerivationBuilder<Ctx: 'static> {
+    source: Option<FieldKeyId>,
+    output: (FieldKeyId, &'static str),
+    condition: Option<ConditionDecl>,
+    resolver: Option<ResolverDecl>,
+    passthrough: bool,
+    fallback: Option<FieldKeyId>,
+    metadata_only: bool,
+    marker: PhantomData<fn(Ctx)>,
+}
+
+/// Derives the element index into the access field `output`.
+pub fn map_index<Out: 'static, Ctx: 'static>(output: FieldKey<Out, u32>) -> DerivationBuilder<Ctx> {
+    DerivationBuilder {
+        source: None,
+        output: (output.id(), output.name),
+        condition: None,
+        resolver: None,
+        passthrough: false,
+        fallback: None,
+        metadata_only: false,
+        marker: PhantomData,
+    }
+}
+
+impl<Ctx: 'static> DerivationBuilder<Ctx> {
+    /// Takes the logical index from the access field `source`. Without one,
+    /// the logical index is the resolved identity.
+    pub fn from<Tag: 'static, V: RegisterRaw>(mut self, source: FieldKey<Tag, V>) -> Self {
+        self.source = Some(source.id());
+        self
+    }
+
+    /// Applies only to accesses that carry an identity of `domain`.
+    pub fn when_identity_domain(mut self, domain: u32) -> Self {
+        self.condition = Some(ConditionDecl::IdentityDomain(domain));
+        self
+    }
+
+    /// Applies only when `condition` holds.
+    pub fn when<F>(mut self, condition: F) -> Self
+    where
+        F: Fn(&mut Ctx, &RegAccessInfo) -> Result<bool, Error> + 'static,
+    {
+        self.condition = Some(ConditionDecl::Callback(condition_callback(condition)));
+        self
+    }
+
+    /// Resolves through the index resolver bound to `key` on the map.
+    pub fn using_resolver<Tag: 'static>(mut self, key: FieldKey<Tag, u32>) -> Self {
+        self.resolver = Some(ResolverDecl::Slot((key.id(), key.name)));
+        self
+    }
+
+    /// Resolves through `resolver` directly.
+    pub fn using<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(&mut Ctx, &RegAccessInfo) -> Result<u32, Error> + 'static,
+    {
+        self.resolver = Some(ResolverDecl::Inline(index_resolver_callback(resolver)));
+        self
+    }
+
+    /// Keeps the logical index when the condition fails.
+    pub fn otherwise_passthrough(mut self) -> Self {
+        self.passthrough = true;
+        self.fallback = None;
+        self
+    }
+
+    /// Takes the index of the access field `fallback` when the condition fails.
+    pub fn otherwise<Tag: 'static>(mut self, fallback: FieldKey<Tag, u32>) -> Self {
+        self.fallback = Some(fallback.id());
+        self.passthrough = false;
+        self
+    }
+
+    /// Publishes the derived index as an access field without moving the element.
+    pub fn metadata_only(mut self) -> Self {
+        self.metadata_only = true;
+        self
+    }
+}
+
+/// A named set of index derivations that its member registers run before an
+/// access. Members share one type-erased plan.
+pub struct AccessGroup<'a, Ctx: 'static> {
+    core: &'a mut MapCore,
+    plan: AccessGroupPlan,
+    members: Vec<NodePtr>,
+    marker: PhantomData<fn(Ctx)>,
+}
+
+impl<Ctx: 'static> RegisterMap<Ctx> {
+    /// Starts an access group named `name`.
+    pub fn access_group(&mut self, name: &str) -> Result<AccessGroup<'_, Ctx>, Error> {
+        self.core.mutable_bindings()?;
+        Ok(AccessGroup {
+            core: &mut self.core,
+            plan: AccessGroupPlan {
+                name: Rc::from(name),
+                coordinates: Vec::new(),
+                derivations: Vec::new(),
+            },
+            members: Vec::new(),
+            marker: PhantomData,
+        })
+    }
+}
+
+impl<Ctx: 'static> AccessGroup<'_, Ctx> {
+    /// Adds a register to the group.
+    pub fn member<T: RegisterValue, const RANK: usize>(mut self, register: &RegView<T, Ctx, RANK>) -> Self {
+        self.members.push(register.node());
+        self
+    }
+
+    /// Publishes the element's coordinate along `dimension` as access field
+    /// `key`. A key narrower than `u32` truncates the coordinate.
+    pub fn coordinate<Tag: 'static, V: RegisterRaw>(mut self, key: FieldKey<Tag, V>, dimension: u8) -> Self {
+        self.plan.coordinates.push(Coordinate {
+            key: key.id(),
+            name: key.name,
+            dimension,
+            convert: (TypeId::of::<V>() != TypeId::of::<u32>()).then_some(narrow::<V>),
+            identity: false,
+        });
+        self
+    }
+
+    /// Publishes the resolved identity as access field `key`.
+    pub fn identity<Tag: 'static>(mut self, key: FieldKey<Tag, u32>) -> Self {
+        self.plan.coordinates.push(Coordinate {
+            key: key.id(),
+            name: key.name,
+            dimension: u8::MAX,
+            convert: None,
+            identity: true,
+        });
+        self
+    }
+
+    /// Adds a derivation of the element index.
+    pub fn derive(mut self, derivation: DerivationBuilder<Ctx>) -> Self {
+        // Without an explicit source the derivation reads the group's first coordinate.
+        let source = derivation
+            .source
+            .or_else(|| self.plan.coordinates.first().map(|coordinate| coordinate.key));
+        self.plan.derivations.push(PlanDerivation {
+            source: source.unwrap_or_else(|| TypeId::of::<()>()),
+            output: derivation.output.0,
+            output_name: derivation.output.1,
+            condition: derivation.condition.map(|condition| match condition {
+                ConditionDecl::IdentityDomain(domain) => PlanCondition {
+                    callback: condition_callback(move |_: &mut (), info: &RegAccessInfo| {
+                        Ok(info.identity_domain() == Some(domain))
+                    }),
+                },
+                ConditionDecl::Callback(callback) => PlanCondition { callback },
+            }),
+            resolver: match derivation.resolver {
+                Some(ResolverDecl::Slot((key, name))) => {
+                    let slot = self.core.index_slot(key, name);
+                    self.core.require_index_slot(slot);
+                    PlanResolver::Slot(slot)
+                }
+                Some(ResolverDecl::Inline(callback)) => PlanResolver::Inline(Box::new(callback)),
+                None => PlanResolver::Slot(u32::MAX),
+            },
+            fallback: derivation.fallback,
+            passthrough: derivation.passthrough,
+            metadata_only: derivation.metadata_only,
+        });
+        self
+    }
+
+    /// Installs the group on its members. A group with one plain coordinate and
+    /// one keyed, unconditional resolver runs on the mapped fast path.
+    pub fn install(self) -> Result<(), Error> {
+        let Self {
+            core,
+            mut plan,
+            members,
+            ..
+        } = self;
+        core.mutable_bindings()?;
+        let name = plan.name.clone();
+        let invalid = move |what: &str| Error::configuration(format!("access group {name}: {what}"));
+        if members.is_empty() {
+            return Err(invalid("has no member"));
+        }
+        for derivation in &mut plan.derivations {
+            if !plan.coordinates.iter().any(|coordinate| coordinate.key == derivation.source) {
+                return Err(invalid("a derivation has no source coordinate"));
+            }
+            match &mut derivation.resolver {
+                PlanResolver::Slot(u32::MAX) => return Err(invalid("a derivation has no resolver")),
+                _ => {}
+            }
+        }
+        // `(resolver slot, metadata only)` of the fast plan, if there is one.
+        let single = match (plan.coordinates.as_slice(), plan.derivations.as_slice()) {
+            ([coordinate], [derivation]) if !coordinate.identity && derivation.condition.is_none() => match derivation.resolver {
+                PlanResolver::Slot(slot) => Some((slot, derivation.metadata_only)),
+                PlanResolver::Inline(_) => None,
+            },
+            _ => None,
+        };
+        let plan = Rc::new(plan);
+        for node in members {
+            // SAFETY: the map is being configured and no other reference to
+            // the node exists.
+            let register = unsafe { entity_mut(node) };
+            if let Some((slot, metadata_only)) = single {
+                let (coordinate, derivation) = (&plan.coordinates[0], &plan.derivations[0]);
+                if usize::from(coordinate.dimension) >= usize::from(register.rank) {
+                    return Err(invalid("coordinate dimension outside rank"));
+                }
+                let dimension = usize::from(coordinate.dimension);
+                register.single_index = Some(Box::new(SingleIndexPlan {
+                    site: MappedIndexSite {
+                        source: coordinate.key,
+                        output: derivation.output,
+                        source_name: coordinate.name,
+                        output_name: derivation.output_name,
+                        dimension: coordinate.dimension,
+                    },
+                    extent: register.dims[dimension],
+                    coefficient: register.multipliers[dimension],
+                    resolver: slot,
+                    metadata_only,
+                }));
+            }
+            register.derivations.push(Derivation {
+                name: plan.name.clone(),
+                plan: Rc::clone(&plan),
+            });
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,6 @@
+# The vendored hlog runtime for binaries cargo runs from outside this
+# workspace, such as doctests. Test and example binaries also carry an rpath
+# (see build.rs); an LD_LIBRARY_PATH set by the caller is kept.
+[env]
+DYLD_LIBRARY_PATH = { value = "vendor/hlog/lib", relative = true }
+LD_LIBRARY_PATH = { value = "vendor/hlog/lib", relative = true }

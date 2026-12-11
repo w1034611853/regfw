@@ -36,6 +36,14 @@ typedef enum HLogLevel {
     HLOG_LEVEL_OFF = 6,
 } HLogLevel;
 
+/* Native-endian unsigned groups; values are group sizes in bytes. */
+typedef enum HLogDumpFormat {
+    HLOG_DUMP_U8 = 1,
+    HLOG_DUMP_U16 = 2,
+    HLOG_DUMP_U32 = 4,
+    HLOG_DUMP_U64 = 8,
+} HLogDumpFormat;
+
 typedef struct HLogConfig {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -186,6 +194,20 @@ int32_t hlog_write(const HLogLogger *logger, uint32_t level, const uint8_t *func
                    size_t message_len);
 int32_t hlog_hexdump(const HLogLogger *logger, uint32_t level, const uint8_t *function, size_t function_len,
                      const uint8_t *file, size_t file_len, uint32_t line, const uint8_t *data, size_t data_len);
+
+/* Since 3.2.0, additive ABI v3 symbols. Existing hexdump APIs use U8.
+ * Each 16-byte row is a separate prefixed record; dumps are serialized as a
+ * batch. data_len is always bytes, independent of format (1/2/4/8).
+ * Partial final groups use ?? for missing bytes; unaligned data is supported.
+ */
+int32_t hlog_hexdump_ex(const HLogLogger *logger, uint32_t level,
+                       const uint8_t *function, size_t function_len,
+                       const uint8_t *file, size_t file_len, uint32_t line,
+                       const uint8_t *data, size_t data_len, uint32_t format);
+int32_t hlog_console_hexdump_ex(const HLogLogger *logger, uint32_t level,
+                               const uint8_t *function, size_t function_len,
+                               const uint8_t *file, size_t file_len, uint32_t line,
+                               const uint8_t *data, size_t data_len, uint32_t format);
 
 int32_t hlog_logger_set_level(HLogLogger *logger, uint32_t level);
 int32_t hlog_set_default_level(uint32_t level);
@@ -402,6 +424,34 @@ static inline int32_t hlog_console_printf(const HLogLogger *logger, HLogLevel le
                                (uint32_t)__LINE__, (const uint8_t *)(data_value), (size_t)(data_length)); \
         }                                                                                               \
     } while (0)
+
+/* C callers pass an explicit byte count. C++ adds array/span overloads. */
+#define HLOG_DETAIL_DUMP_FORMAT_IMPL(logger_expr, level_value, format_value, data_value, data_length, console_only) \
+    do { \
+        const HLogLogger *hlog_dump_logger = (logger_expr); \
+        HLogLevel hlog_dump_level = (level_value); \
+        if ((console_only) ? (hlog_dump_logger && hlog_dump_level != HLOG_LEVEL_OFF) \
+                           : hlog_enabled(hlog_dump_logger, (uint32_t)hlog_dump_level)) { \
+            (void)((console_only) ? hlog_console_hexdump_ex : hlog_hexdump_ex)( \
+                hlog_dump_logger, (uint32_t)hlog_dump_level, \
+                (const uint8_t *)__func__, strlen(__func__), \
+                (const uint8_t *)__FILE__, strlen(__FILE__), (uint32_t)__LINE__, \
+                (const uint8_t *)(data_value), (size_t)(data_length), (uint32_t)(format_value)); \
+        } \
+    } while (0)
+
+#define HLOG_HEXDUMP_TRACE(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_TRACE, format, data, length, 0)
+#define HLOG_HEXDUMP_DEBUG(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_DEBUG, format, data, length, 0)
+#define HLOG_HEXDUMP_INFO(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_INFO, format, data, length, 0)
+#define HLOG_HEXDUMP_WARN(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_WARN, format, data, length, 0)
+#define HLOG_HEXDUMP_ERROR(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_ERROR, format, data, length, 0)
+#define HLOG_HEXDUMP_CRITICAL(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_CRITICAL, format, data, length, 0)
+#define HLOG_CONSOLE_HEXDUMP_TRACE(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_TRACE, format, data, length, 1)
+#define HLOG_CONSOLE_HEXDUMP_DEBUG(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_DEBUG, format, data, length, 1)
+#define HLOG_CONSOLE_HEXDUMP_INFO(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_INFO, format, data, length, 1)
+#define HLOG_CONSOLE_HEXDUMP_WARN(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_WARN, format, data, length, 1)
+#define HLOG_CONSOLE_HEXDUMP_ERROR(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_ERROR, format, data, length, 1)
+#define HLOG_CONSOLE_HEXDUMP_CRITICAL(logger, format, data, length) HLOG_DETAIL_DUMP_FORMAT_IMPL(logger, HLOG_LEVEL_CRITICAL, format, data, length, 1)
 
 #endif
 

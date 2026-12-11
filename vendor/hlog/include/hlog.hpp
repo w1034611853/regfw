@@ -6,10 +6,12 @@
 #include <cstring>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -20,6 +22,12 @@
 #endif
 
 namespace hlog {
+
+enum class HexdumpFormat : uint32_t { u8 = 1, u16 = 2, u32 = 4, u64 = 8 };
+inline constexpr auto u8 = HexdumpFormat::u8;
+inline constexpr auto u16 = HexdumpFormat::u16;
+inline constexpr auto u32 = HexdumpFormat::u32;
+inline constexpr auto u64 = HexdumpFormat::u64;
 
 class Logger {
 public:
@@ -77,32 +85,34 @@ public:
         (void)hlog_flush();
     }
 
-    template <typename Format, typename... Args>
-    void write_unchecked(HLogLevel level, const char *function, const char *file, uint32_t line, Format &&format,
-                         Args &&...args) const
+    // Const references permit the language's temporary-value binding for bit
+    // fields. Ordinary objects remain referenced, including noncopyable values.
+    // Formatting is synchronous; no reference escapes this call.
+    template <typename... Args>
+    void write_unchecked(HLogLevel level, const char *function, const char *file, uint32_t line, fmt::format_string<Args...> format,
+                         const Args &...args) const
     {
         if (handle_ == nullptr) {
             return;
         }
 
         fmt::memory_buffer message;
-        fmt::format_to(std::back_inserter(message), std::forward<Format>(format), std::forward<Args>(args)...);
+        fmt::vformat_to(std::back_inserter(message), format, fmt::make_format_args(args...));
         (void)hlog_write(handle_, static_cast<uint32_t>(level), reinterpret_cast<const uint8_t *>(function),
                          function ? std::strlen(function) : 0, reinterpret_cast<const uint8_t *>(file),
                          file ? std::strlen(file) : 0, line, reinterpret_cast<const uint8_t *>(message.data()),
                          message.size());
     }
 
-    template <typename Format, typename... Args>
+    template <typename... Args>
     void console_write(HLogLevel level, const char *function, const char *file, uint32_t line,
-                       Format &&format, Args &&...args) const
+                       fmt::format_string<Args...> format, const Args &...args) const
     {
         if (handle_ == nullptr || level == HLOG_LEVEL_OFF) {
             return;
         }
         fmt::memory_buffer message;
-        fmt::format_to(std::back_inserter(message), std::forward<Format>(format),
-                       std::forward<Args>(args)...);
+        fmt::vformat_to(std::back_inserter(message), format, fmt::make_format_args(args...));
         (void)hlog_console_write(handle_, static_cast<uint32_t>(level),
             reinterpret_cast<const uint8_t *>(function), function ? std::strlen(function) : 0,
             reinterpret_cast<const uint8_t *>(file), file ? std::strlen(file) : 0, line,
@@ -149,6 +159,38 @@ public:
 private:
     HLogLogger *handle_{nullptr};
 };
+
+namespace detail {
+inline const HLogLogger *dump_handle(const Logger &logger) noexcept { return logger.raw_handle(); }
+inline const HLogLogger *dump_handle(const HLogLogger *logger) noexcept { return logger; }
+
+inline void dump_bytes(const HLogLogger *logger, HLogLevel level, HexdumpFormat format,
+                       const char *function, const char *file, uint32_t line,
+                       const void *data, size_t length, bool console_only) noexcept
+{
+    (void)(console_only ? hlog_console_hexdump_ex : hlog_hexdump_ex)(
+        logger, static_cast<uint32_t>(level),
+        reinterpret_cast<const uint8_t *>(function), std::strlen(function),
+        reinterpret_cast<const uint8_t *>(file), std::strlen(file), line,
+        static_cast<const uint8_t *>(data), length, static_cast<uint32_t>(format));
+}
+
+template <class Buffer>
+void dump_buffer(const HLogLogger *logger, HLogLevel level, HexdumpFormat format,
+                 const char *function, const char *file, uint32_t line,
+                 const Buffer &buffer, bool console_only)
+{
+    const auto *data = std::data(buffer);
+    using Element = std::remove_pointer_t<decltype(data)>;
+    static_assert(std::is_trivially_copyable_v<Element> && !std::is_volatile_v<Element>,
+                  "hexdump needs contiguous, trivially copyable, non-volatile elements");
+    const auto count = std::size(buffer);
+    if (count > std::numeric_limits<size_t>::max() / sizeof(Element)) {
+        throw std::length_error("hexdump buffer size overflow");
+    }
+    dump_bytes(logger, level, format, function, file, line, data, count * sizeof(Element), console_only);
+}
+} // namespace detail
 
 struct QueryParam {
     HLogQueryParamSpec raw;
@@ -310,11 +352,11 @@ public:
         }
     }
 
-    template <typename Format, typename... Args>
-    void print(Format &&format, Args &&...args)
+    template <typename... Args>
+    void print(fmt::format_string<Args...> format, const Args &...args)
     {
         fmt::memory_buffer buffer;
-        fmt::format_to(std::back_inserter(buffer), std::forward<Format>(format), std::forward<Args>(args)...);
+        fmt::vformat_to(std::back_inserter(buffer), format, fmt::make_format_args(args...));
         write(std::string_view(buffer.data(), buffer.size()));
     }
 
@@ -517,5 +559,45 @@ inline bool load_level_config(const char *path) noexcept
                                                  static_cast<size_t>(data_length));                 \
         }                                                                                          \
     } while (0)
+
+// (format, buffer), (logger, format, buffer), or (logger, format, pointer, bytes).
+// The logger expression is evaluated once; format/buffer are evaluated only
+// after the level check. Both hlog::Logger and native C handles are accepted.
+#define HLOG_DETAIL_DUMP_GUARD(level_value, console_only, logger_expr, ...) \
+    do { \
+        auto &&hlog_dump_logger_ref = (logger_expr); \
+        const HLogLogger *hlog_dump_logger = ::hlog::detail::dump_handle(hlog_dump_logger_ref); \
+        const HLogLevel hlog_dump_level = (level_value); \
+        if ((console_only) ? (hlog_dump_logger && hlog_dump_level != HLOG_LEVEL_OFF) \
+                           : hlog_enabled(hlog_dump_logger, static_cast<uint32_t>(hlog_dump_level))) { \
+            __VA_ARGS__; \
+        } \
+    } while (0)
+#define HLOG_DETAIL_DUMP_BUFFER(level, console_only, logger, format, buffer) \
+    HLOG_DETAIL_DUMP_GUARD(level, console_only, logger, \
+        ::hlog::detail::dump_buffer(hlog_dump_logger, hlog_dump_level, static_cast<::hlog::HexdumpFormat>(format), \
+            __func__, __FILE__, static_cast<uint32_t>(__LINE__), (buffer), console_only))
+#define HLOG_DETAIL_DUMP_POINTER(level, console_only, logger, format, data, length) \
+    HLOG_DETAIL_DUMP_GUARD(level, console_only, logger, \
+        ::hlog::detail::dump_bytes(hlog_dump_logger, hlog_dump_level, static_cast<::hlog::HexdumpFormat>(format), \
+            __func__, __FILE__, static_cast<uint32_t>(__LINE__), (data), static_cast<size_t>(length), console_only))
+#define HLOG_DETAIL_DUMP_DEFAULT(level, console_only, format, buffer) \
+    HLOG_DETAIL_DUMP_BUFFER(level, console_only, ::hlog::Logger::from_handle(hlog_default_logger()), format, buffer)
+#define HLOG_DETAIL_DUMP_SELECT(_1, _2, _3, _4, NAME, ...) NAME
+#define HLOG_DETAIL_DUMP_LEVEL(level, console_only, ...) \
+    HLOG_DETAIL_DUMP_SELECT(__VA_ARGS__, HLOG_DETAIL_DUMP_POINTER, HLOG_DETAIL_DUMP_BUFFER, HLOG_DETAIL_DUMP_DEFAULT, unused)(level, console_only, __VA_ARGS__)
+
+#define HLOG_HEXDUMP_TRACE(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_TRACE, false, __VA_ARGS__)
+#define HLOG_HEXDUMP_DEBUG(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_DEBUG, false, __VA_ARGS__)
+#define HLOG_HEXDUMP_INFO(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_INFO, false, __VA_ARGS__)
+#define HLOG_HEXDUMP_WARN(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_WARN, false, __VA_ARGS__)
+#define HLOG_HEXDUMP_ERROR(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_ERROR, false, __VA_ARGS__)
+#define HLOG_HEXDUMP_CRITICAL(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_CRITICAL, false, __VA_ARGS__)
+#define HLOG_CONSOLE_HEXDUMP_TRACE(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_TRACE, true, __VA_ARGS__)
+#define HLOG_CONSOLE_HEXDUMP_DEBUG(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_DEBUG, true, __VA_ARGS__)
+#define HLOG_CONSOLE_HEXDUMP_INFO(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_INFO, true, __VA_ARGS__)
+#define HLOG_CONSOLE_HEXDUMP_WARN(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_WARN, true, __VA_ARGS__)
+#define HLOG_CONSOLE_HEXDUMP_ERROR(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_ERROR, true, __VA_ARGS__)
+#define HLOG_CONSOLE_HEXDUMP_CRITICAL(...) HLOG_DETAIL_DUMP_LEVEL(HLOG_LEVEL_CRITICAL, true, __VA_ARGS__)
 
 #endif
