@@ -17,6 +17,7 @@ use crate::access_info::{
     MappedIndexSite, RegAccessInfo, ScalarAccessFrame, ScalarReadContext, TypedRegAccessInfo,
 };
 use crate::behavior::{self, Access, AccessRule, RegInit};
+use crate::dsl::FieldDesc;
 use crate::callback::{
     ConditionCallback, CtxPtr, EventCallback, IndexResolverCallback, ScalarReadBehavior,
     ScalarReadSource, ScalarWriteBehavior, WideEventCallback, WideReadBehavior, WideReadSource,
@@ -313,16 +314,13 @@ impl RegDesc {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct Coordinate {
-    pub key: FieldKeyId,
-    pub name: &'static str,
+    pub key: FieldDesc,
     pub dimension: u8,
-    /// Truncation to the field width; absent for `u32` fields.
-    pub convert: Option<fn(u32) -> RegData>,
     pub identity: bool,
 }
 
 pub(crate) enum Resolver {
-    /// Index into `MapCore::access_resolvers`.
+    /// Index into `MapCore::index_slots`; `u32::MAX` while a derivation has none.
     Slot(u32),
     Inline(Box<IndexResolverCallback>),
 }
@@ -332,12 +330,15 @@ pub(crate) struct Condition {
 }
 
 pub(crate) struct PlanDerivation {
-    pub source: FieldKeyId,
-    pub output: FieldKeyId,
-    pub output_name: &'static str,
+    pub source: FieldDesc,
+    pub output: FieldDesc,
     pub condition: Option<Condition>,
+    /// Domain an identity-domain condition names; a user predicate keeps `None`.
+    pub condition_domain: Option<u32>,
     pub resolver: Resolver,
-    pub fallback: Option<FieldKeyId>,
+    /// Key of a keyed resolver; `None` for an inline one.
+    pub resolver_name: Option<&'static str>,
+    pub fallback: Option<FieldDesc>,
     /// When the condition fails, the logical index passes through.
     pub passthrough: bool,
     pub metadata_only: bool,
@@ -366,18 +367,15 @@ impl AccessGroupPlan {
                 }
             } else {
                 match info.request_index.dimension(usize::from(c.dimension)) {
-                    Some(coordinate) => match c.convert {
-                        Some(convert) => convert(coordinate),
-                        None => RegData::from(coordinate),
-                    },
+                    Some(coordinate) => RegData::from(coordinate) & low_mask(u32::from(c.key.bits)),
                     None => return Err(Failure::new(ErrorKind::Device, "coordinate dimension missing")),
                 }
             };
             info.index_fields
-                .insert(c.key, c.name, value, (!c.identity).then_some(c.dimension))?;
+                .insert(c.key.id, c.key.name, value, (!c.identity).then_some(c.dimension))?;
         }
         for d in &self.derivations {
-            let (logical, dimension) = match info.index_fields.get(d.source) {
+            let (logical, dimension) = match info.index_fields.get(d.source.id) {
                 Some(field) => (field.value, field.dimension),
                 None => (0, None),
             };
@@ -396,7 +394,7 @@ impl AccessGroupPlan {
             } else if d.passthrough {
                 logical
             } else {
-                match d.fallback.and_then(|key| info.index_fields.get(key)) {
+                match d.fallback.and_then(|key| info.index_fields.get(key.id)) {
                     Some(field) => field.value,
                     None => {
                         return Err(Failure::new(
@@ -407,8 +405,8 @@ impl AccessGroupPlan {
                 }
             };
             info.mapped_fields.insert(
-                d.output,
-                d.output_name,
+                d.output.id,
+                d.output.name,
                 value,
                 if d.metadata_only { None } else { Some(dimension) },
             )?;
@@ -829,6 +827,11 @@ impl EntityState {
         out
     }
 
+    /// Name of the entity the register belongs to: its name without the register.
+    pub(crate) fn entity_name(&self) -> &str {
+        self.name.rsplit_once('.').map_or(self.name.as_str(), |(entity, _)| entity)
+    }
+
     pub(crate) fn element_name(&self, linear: u32) -> String {
         let mut out = self.name.clone();
         if self.count > 1 {
@@ -966,13 +969,17 @@ impl EntityState {
 }
 
 /// In-flight multi-beat state, for snapshots. Nothing here runs on the MMIO path.
-#[allow(dead_code)] // consumed by `snapshot` in M1b
 impl EntityState {
     /// Elements with in-flight state and their state, ascending.
     pub(crate) fn transactions(&self) -> impl Iterator<Item = (u32, &TransactionState)> {
         // SAFETY: the list is only read here.
         let slots = unsafe { &*self.transactions.get() };
         slots.iter().map(|slot| (slot.0, &slot.1))
+    }
+
+    /// Words one element of this register occupies in a snapshot.
+    pub(crate) fn snapshot_words(&self) -> usize {
+        self.count as usize * if self.is_wide() { (self.value_bytes as usize).div_ceil(8) } else { 1 }
     }
 }
 
@@ -1296,6 +1303,20 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
             count: (*node).element_count(),
             marker: PhantomData,
         }
+    }
+
+    /// Adopts the whole register `node` was created for. `reg_entity!` checks
+    /// the register's type where it is declared; this re-checks its width and
+    /// rank.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn adopt(node: crate::view::EntityRef) -> Self {
+        // SAFETY: an `EntityRef` comes from a live map.
+        let register = unsafe { &*node.node };
+        debug_assert_eq!(register.value_bits as usize, T::BITS, "register type width differs from its descriptor");
+        debug_assert_eq!(register.rank as usize, RANK, "register rank differs from its descriptor");
+        // SAFETY: as `from_node`.
+        unsafe { Self::from_node(node.node) }
     }
 
     #[inline(always)]

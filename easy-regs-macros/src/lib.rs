@@ -1,102 +1,149 @@
-//! `#[easy_regs]`：为一个内联模块中的 bilge bitfield 寄存器批量生成
-//! `register_framework::TypedReg<T, Ctx>` 字段级 backdoor getter/setter。
+//! Proc macros of the register framework.
 //!
-//! 默认框架路径是 `::register_framework`：
+//! - [`#[easy_regs]`](easy_regs) gives the bilge bitfield structs of a module
+//!   field accessors on their register views;
+//! - [`#[register_error]`](register_error) makes SNAFU errors name the line
+//!   they were built on.
 //!
-//! ```ignore
-//! #[easy_regs]
-//! pub mod regs { ... }
+//! Both reference the framework as `::register_framework`. Pass
+//! `framework = path` when it is embedded under another path.
+//!
 //! ```
+//! use bilge::prelude::*;
+//! use easy_regs_macros::easy_regs;
+//! use register_framework::{reg_dump, RegDesc, RegisterMap};
 //!
-//! 若 `reg_map.rs` 作为当前 crate 的模块使用：
+//! #[easy_regs]
+//! pub mod regs {
+//!     use bilge::prelude::*;
 //!
-//! ```ignore
-//! #[easy_regs(framework = crate::reg_map)]
-//! pub mod regs { ... }
+//!     /// Command register.
+//!     #[bitsize(32)]
+//!     #[derive(FromBits, DebugBits, Clone, Copy)]
+//!     pub struct Control {
+//!         pub start: bool,
+//!         pub queue: u4,
+//!         reserved: u27,
+//!     }
+//! }
+//!
+//! use regs::ControlEasyRegExt;
+//!
+//! let mut map = RegisterMap::<()>::new(0x100, "DEV").unwrap();
+//! let control = map.create_reg::<regs::Control, 0>(RegDesc::new("CONTROL", 0, 32), None).unwrap();
+//! map.finish().unwrap();
+//! control.set_start(true).set_queue(u4::new(5));
+//! assert!((control.start(), control.queue()) == (true, u4::new(5)));
+//! // A reserved field has no accessor, but a dump still lists it.
+//! assert_eq!(reg_dump!(&control).to_string(), "  DEV.CONTROL = 0x0000000b {start=1, queue=0x5, reserved_i=0}\n");
 //! ```
 
 use proc_macro::TokenStream;
+use proc_macro2::TokenStream as Tokens;
 use quote::{format_ident, quote, ToTokens};
-use syn::parse::{Parse, ParseStream, Parser};
+use syn::parse::{Parse, ParseStream};
+use syn::punctuated::Punctuated;
 use syn::{
-    parse_macro_input, punctuated::Punctuated, Attribute, Error, Expr, Fields, Ident, Item, ItemEnum,
-    ItemMod, ItemStruct, Lit, Meta, Path, Result, Token, Type, Variant,
+    parse_macro_input, parse_quote, Attribute, Error, Expr, Fields, Ident, Item, ItemMod, ItemStruct, Lit, LitStr,
+    Meta, MetaList, Path, Result, Token, Type,
 };
 
-struct EasyRegsArgs {
+/// Options of both macros: where to find the framework.
+struct FrameworkArgs {
     framework: Path,
 }
 
-impl Default for EasyRegsArgs {
-    fn default() -> Self {
-        Self {
-            framework: syn::parse_quote!(::register_framework),
-        }
-    }
-}
-
-impl Parse for EasyRegsArgs {
+impl Parse for FrameworkArgs {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
-        if input.is_empty() {
-            return Ok(Self::default());
-        }
-
-        let mut args = Self::default();
+        let mut args = Self {
+            framework: parse_quote!(::register_framework),
+        };
         while !input.is_empty() {
             let key: Ident = input.parse()?;
             input.parse::<Token![=]>()?;
-            match key.to_string().as_str() {
-                "framework" => {
-                    args.framework = input.parse()?;
-                }
-                _ => {
-                    return Err(Error::new(
-                        key.span(),
-                        "unknown easy_regs option; supported: framework = path",
-                    ));
-                }
+            if key != "framework" {
+                return Err(Error::new(
+                    key.span(),
+                    format_args!("unknown {key} option; supported: framework = path"),
+                ));
             }
-
+            args.framework = input.parse()?;
             if input.peek(Token![,]) {
                 input.parse::<Token![,]>()?;
             } else if !input.is_empty() {
-                return Err(input.error("expected `,` between easy_regs options"));
+                return Err(input.error("expected `,` between options"));
             }
         }
         Ok(args)
     }
 }
 
+// ---------------------------------------------------------------------------
+// #[easy_regs]
+// ---------------------------------------------------------------------------
+
+/// Generates, for every `#[bitsize(N)]` struct of an inline module:
+///
+/// - inherent `raw()` and `from_raw()`;
+/// - its [`RegDumpFields`](register_framework::RegDumpFields) implementation,
+///   one entry per field;
+/// - a `RegisterEasyRegExt` trait for
+///   [`RegView<Register>`](register_framework::RegView): a getter, a setter
+///   and, for unsigned fields, wrapping `inc`, `inc_by`, `dec` and `dec_by`.
+///
+/// Setters store through the view: no MMIO access and no callback runs.
+/// Reserved and padding fields get no accessor, and `#[easy(skip)]` hides a
+/// field the same way. The module's `easy_regs_prelude` exports the extension
+/// traits.
 #[proc_macro_attribute]
 pub fn easy_regs(args: TokenStream, input: TokenStream) -> TokenStream {
-    let args = parse_macro_input!(args as EasyRegsArgs);
+    let args = parse_macro_input!(args as FrameworkArgs);
     let mut module = parse_macro_input!(input as ItemMod);
-
-    match expand_easy_regs(&args, &mut module) {
+    match expand_easy_regs(&args.framework, &mut module) {
         Ok(()) => quote!(#module).into(),
         Err(error) => error.into_compile_error().into(),
     }
 }
 
-fn expand_easy_regs(args: &EasyRegsArgs, module: &mut ItemMod) -> Result<()> {
-    let (_, items) = module.content.as_mut().ok_or_else(|| {
-        Error::new_spanned(
-            &module.ident,
-            "#[easy_regs] requires an inline module: `pub mod name { ... }`",
-        )
-    })?;
-
-    let register_structs: Vec<ItemStruct> = items
+fn expand_easy_regs(framework: &Path, module: &mut ItemMod) -> Result<()> {
+    let items = &mut module
+        .content
+        .as_mut()
+        .ok_or_else(|| {
+            Error::new_spanned(
+                &module.ident,
+                "#[easy_regs] requires an inline module: `pub mod name { ... }`",
+            )
+        })?
+        .1;
+    let registers: Vec<&ItemStruct> = items
         .iter()
         .filter_map(|item| match item {
-            Item::Struct(item_struct) if has_bitsize(&item_struct.attrs) => {
-                Some(item_struct.clone())
+            Item::Struct(item_struct) if item_struct.attrs.iter().any(|attr| attr.path().is_ident("bitsize")) => {
+                Some(item_struct)
             }
             _ => None,
         })
         .collect();
-
-    // `#[easy(skip)]` is consumed by this macro and must not be forwarded to rustc/bilge.
+    if registers.is_empty() {
+        return Err(Error::new_spanned(
+            &module.ident,
+            "#[easy_regs] found no `#[bitsize(...)]` struct in this module",
+        ));
+    }
+    let mut generated: Vec<Item> = Vec::new();
+    let mut extensions = Vec::new();
+    for register in &registers {
+        generated.extend(register_items(register, framework)?);
+        extensions.push(format_ident!("{}EasyRegExt", register.ident));
+    }
+    generated.push(parse_quote! {
+        /// The extension traits of the registers of this module.
+        pub mod easy_regs_prelude {
+            #(pub use super::#extensions;)*
+        }
+    });
+    // `#[easy(..)]` is consumed here; it must not reach rustc or bilge.
     for item in items.iter_mut() {
         if let Item::Struct(item_struct) = item {
             if let Fields::Named(fields) = &mut item_struct.fields {
@@ -106,587 +153,344 @@ fn expand_easy_regs(args: &EasyRegsArgs, module: &mut ItemMod) -> Result<()> {
             }
         }
     }
-
-    if register_structs.is_empty() {
-        return Err(Error::new_spanned(
-            &module.ident,
-            "#[easy_regs] found no `#[bitsize(...)]` structs in this module",
-        ));
-    }
-
-    let framework = &args.framework;
-    let mut generated_items = Vec::<Item>::new();
-    let mut extension_traits = Vec::<Ident>::new();
-
-    for register in &register_structs {
-        let generated = generate_register_extension(register, framework)?;
-        extension_traits.push(format_ident!("{}EasyRegExt", register.ident));
-        let file: syn::File = syn::parse2(generated)?;
-        generated_items.extend(file.items);
-    }
-
-    let prelude = quote! {
-        /// `#[easy_regs]` 为本模块生成的字段访问扩展 trait。
-        pub mod easy_regs_prelude {
-            #(pub use super::#extension_traits;)*
-        }
-    };
-    let prelude_file: syn::File = syn::parse2(prelude)?;
-    generated_items.extend(prelude_file.items);
-    items.extend(generated_items);
+    items.extend(generated);
     Ok(())
 }
 
-fn has_bitsize(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| attr.path().is_ident("bitsize"))
-}
-
-fn generate_register_extension(register: &ItemStruct, framework: &Path) -> Result<proc_macro2::TokenStream> {
-    let register_ident = &register.ident;
-    let trait_ident = format_ident!("{}EasyRegExt", register_ident);
-
+/// The items one register gets.
+fn register_items(register: &ItemStruct, framework: &Path) -> Result<Vec<Item>> {
     let Fields::Named(fields) = &register.fields else {
         return Err(Error::new_spanned(
             register,
             "#[easy_regs] only supports bitfield structs with named fields",
         ));
     };
-
-    let mut trait_methods = Vec::new();
-    let mut impl_methods = Vec::new();
-    let mut dump_field_pushes = Vec::new();
-    let mut reserved_count = 0;
-    let mut padding_count = 0;
-
+    let name = &register.ident;
+    // Signature and body of every accessor.
+    let mut methods: Vec<(Tokens, Tokens)> = Vec::new();
+    let mut dumps = Vec::new();
+    let (mut reserved, mut padding) = (0, 0);
     for field in &fields.named {
-        let field_ident = field.ident.as_ref().expect("named field");
-        let field_ty = &field.ty;
-        let name = field_ident.to_string();
-        // bilge 0.2 numbers anonymous reserved and padding fields before
-        // it generates their getter-only accessors.
-        let special_getter = match name.as_str() {
+        let (getter, ty) = (field.ident.as_ref().expect("named field"), &field.ty);
+        // bilge numbers the reserved and padding fields of a struct.
+        let numbered = match getter.to_string().as_str() {
             "reserved" | "_reserved" => {
-                reserved_count += 1;
-                Some(format_ident!("reserved_{}", "i".repeat(reserved_count), span = field_ident.span()))
+                reserved += 1;
+                Some(format_ident!("reserved_{}", "i".repeat(reserved), span = getter.span()))
             }
             "padding" | "_padding" => {
-                padding_count += 1;
-                Some(format_ident!("padding_{}", "i".repeat(padding_count), span = field_ident.span()))
+                padding += 1;
+                Some(format_ident!("padding_{}", "i".repeat(padding), span = getter.span()))
             }
             _ => None,
         };
-
-        // RegDump diagnostics include every hardware field, including reserved fields.
-        // The getter/setter convenience API may still skip reserved/easy(skip) fields.
-        let dump_getter = special_getter.as_ref().unwrap_or(field_ident);
-        dump_field_pushes.push(generate_dump_field(dump_getter, field_ty, framework));
-
-        if special_getter.is_some() || name.starts_with("reserved")
-            || name.contains("reserved_") || name.contains("padding_")
-            || has_easy_skip(&field.attrs)
+        dumps.push(dump_field(numbered.as_ref().unwrap_or(getter), ty, framework));
+        let text = getter.to_string();
+        if numbered.is_some()
+            || text.starts_with("reserved")
+            || text.contains("reserved_")
+            || text.contains("padding_")
+            || easy_skip(&field.attrs)?
         {
             continue;
         }
-
-        let getter_ident = field_ident;
-        let setter_ident = format_ident!("set_{}", field_ident);
-
-        trait_methods.push(quote! {
-            fn #getter_ident(&self) -> #field_ty;
-        });
-        impl_methods.push(quote! {
-            #[inline]
-            fn #getter_ident(&self) -> #field_ty {
-                self.read().#getter_ident()
-            }
-        });
-
-        // v8.10: keep the declared bilge field type visible at the API boundary.
-        // No integer auto-conversion/truncation is performed by easy_regs.
-        // For an arbitrary-width field such as `u12`, callers must pass a
-        // real `u12` (typically `value.u12()` from register-framework).
-        trait_methods.push(quote! {
-            fn #setter_ident(&self, value: #field_ty) -> &Self;
-        });
-        impl_methods.push(quote! {
-            #[inline]
-            fn #setter_ident(&self, value: #field_ty) -> &Self {
-                self.backdoor_modify(|register| {
-                    register.#setter_ident(value);
-                })
-            }
-        });
-
-        // Hardware-internal arithmetic is meaningful only for unsigned numeric
-        // fields. `unsigned_width()` recognizes primitive u8/u16/u32/u64 and
-        // bilge arbitrary-width uN aliases, while bool/enum/custom fields are
-        // deliberately left with getter/setter only.
-        let Some(field_width) = unsigned_field_width(field_ty) else {
-            continue;
-        };
-
-        let inc_ident = format_ident!("{}_inc", field_ident);
-        let inc_by_ident = format_ident!("{}_inc_by", field_ident);
-        let dec_ident = format_ident!("{}_dec", field_ident);
-        let dec_by_ident = format_ident!("{}_dec_by", field_ident);
-
-        trait_methods.push(quote! {
-            fn #inc_ident(&self) -> &Self;
-            fn #inc_by_ident(&self, n: #field_ty) -> &Self;
-            fn #dec_ident(&self) -> &Self;
-            fn #dec_by_ident(&self, n: #field_ty) -> &Self;
-        });
-
-        let (inc_value, inc_by_value, dec_value, dec_by_value) =
-            generate_wrapping_field_values(field_ty, field_width);
-
-        impl_methods.push(quote! {
-            #[inline]
-            fn #inc_ident(&self) -> &Self {
-                self.backdoor_modify(|register| {
-                    let old = register.#getter_ident();
-                    register.#setter_ident(#inc_value);
-                })
-            }
-
-            #[inline]
-            fn #inc_by_ident(&self, n: #field_ty) -> &Self {
-                self.backdoor_modify(|register| {
-                    let old = register.#getter_ident();
-                    register.#setter_ident(#inc_by_value);
-                })
-            }
-
-            #[inline]
-            fn #dec_ident(&self) -> &Self {
-                self.backdoor_modify(|register| {
-                    let old = register.#getter_ident();
-                    register.#setter_ident(#dec_value);
-                })
-            }
-
-            #[inline]
-            fn #dec_by_ident(&self, n: #field_ty) -> &Self {
-                self.backdoor_modify(|register| {
-                    let old = register.#getter_ident();
-                    register.#setter_ident(#dec_by_value);
-                })
-            }
-        });
+        methods.extend(accessors(getter, ty, name, framework));
     }
+    let signatures = methods.iter().map(|(signature, _)| quote!(#signature;));
+    let bodies = methods
+        .iter()
+        .map(|(signature, body)| quote! { #[inline] #signature { #body } });
+    let count = dumps.len();
+    let extension = format_ident!("{}EasyRegExt", name);
+    Ok(vec![
+        parse_quote! {
+            impl #name {
+                /// The register as the raw value of its bitfield width.
+                #[inline]
+                pub fn raw(self) -> <Self as #framework::RegisterValue>::Raw {
+                    #framework::RegisterValue::into_raw(self)
+                }
 
-    Ok(quote! {
-        impl #register_ident {
-            /// 返回与 `#[bitsize]` 声明宽度一致的 raw 值。
-            #[inline]
-            pub fn raw(self) -> <Self as #framework::RegisterValue>::Raw {
-                #framework::RegisterValue::raw(self)
+                /// The register from a raw value of its bitfield width.
+                #[inline]
+                pub fn from_raw(raw: <Self as #framework::RegisterValue>::Raw) -> Self {
+                    #framework::RegisterValue::from_raw(raw)
+                }
             }
-
-            /// 从与 `#[bitsize]` 声明宽度一致的 raw 值构造寄存器强类型。
-            #[inline]
-            pub fn from_raw(raw: <Self as #framework::RegisterValue>::Raw) -> Self {
-                <Self as #framework::RegisterValue>::from_raw(raw)
+        },
+        parse_quote! {
+            impl #framework::RegDumpFields for #name {
+                #[inline]
+                fn reg_dump_fields(self) -> Vec<#framework::RegDumpField> {
+                    let mut __fields = Vec::with_capacity(#count);
+                    #(#dumps)*
+                    __fields
+                }
             }
-        }
-
-        impl #framework::RegDumpFields for #register_ident {
-            #[inline]
-            fn reg_dump_fields(self) -> Vec<#framework::RegDumpField> {
-                let mut __fields = Vec::new();
-                #(#dump_field_pushes)*
-                __fields
+        },
+        parse_quote! {
+            /// Field accessors of `#name` on its register view.
+            pub trait #extension {
+                #(#signatures)*
             }
-        }
-
-        pub trait #trait_ident {
-            #(#trait_methods)*
-        }
-
-        impl<__Ctx, __Index> #trait_ident
-            for #framework::TypedReg<#register_ident, __Ctx, __Index>
-        where
-            __Index: #framework::RegIndexShape,
-        {
-            #(#impl_methods)*
-        }
-    })
+        },
+        parse_quote! {
+            impl<Ctx, const RANK: usize> #extension for #framework::RegView<#name, Ctx, RANK> {
+                #(#bodies)*
+            }
+        },
+    ])
 }
 
-/// Generate one framework-native RegDump field extraction statement.
-///
-/// bilge's common field types are recognized syntactically so diagnostic values
-/// can be normalized to integer hardware notation. Unknown/custom field types
-/// fall back to `Debug` without affecting normal register access APIs.
-fn generate_dump_field(
-    field_ident: &Ident,
-    field_ty: &Type,
-    framework: &Path,
-) -> proc_macro2::TokenStream {
-    let Some(type_ident) = simple_type_ident(field_ty) else {
-        return quote! {
-            __fields.push(#framework::RegDumpField::debug(
-                stringify!(#field_ident),
-                format!("{:?}", self.#field_ident()),
-            ));
-        };
+/// The accessors of one field: getter, setter and, for an unsigned field,
+/// the wrapping `inc`, `inc_by`, `dec` and `dec_by`.
+fn accessors(getter: &Ident, ty: &Type, name: &Ident, framework: &Path) -> Vec<(Tokens, Tokens)> {
+    let setter = format_ident!("set_{}", getter);
+    // Stores the register as `edit` leaves it.
+    let store = |edit: Tokens| {
+        quote! {{
+            self.modify(|raw| {
+                let mut register = <#name as #framework::RegisterValue>::from_raw(*raw);
+                #edit
+                *raw = <#name as #framework::RegisterValue>::into_raw(register);
+            });
+            self
+        }}
     };
-
-    let type_name = type_ident.to_string();
-    if type_name == "bool" {
-        return quote! {
-            __fields.push(#framework::RegDumpField::boolean(
-                stringify!(#field_ident),
-                self.#field_ident(),
-            ));
-        };
-    }
-
-    if let Some(width) = unsigned_width(&type_name) {
-        let width_lit = width as u8;
-        if matches!(width, 8 | 16 | 32 | 64) {
-            return quote! {
-                __fields.push(#framework::RegDumpField::unsigned(
-                    stringify!(#field_ident),
-                    self.#field_ident() as u64,
-                    #width_lit,
-                ));
+    let mut methods = vec![
+        (quote!(fn #getter(&self) -> #ty), quote!(self.read().#getter())),
+        (
+            quote!(fn #setter(&self, value: #ty) -> &Self),
+            store(quote!(register.#setter(value);)),
+        ),
+    ];
+    let Some(width) = unsigned_width(ty) else {
+        return methods;
+    };
+    // A `uN` field keeps the next wider primitive; the value wraps masked to
+    // N bits, so `new` never sees an out-of-range value.
+    let underlying = match width {
+        1..=8 => quote!(u8),
+        9..=16 => quote!(u16),
+        17..=32 => quote!(u32),
+        _ => quote!(u64),
+    };
+    let operations = [("inc", quote!(wrapping_add)), ("dec", quote!(wrapping_sub))];
+    for (suffix, operation) in &operations {
+        for by in [false, true] {
+            // `n` is the operand of the `_by` forms.
+            let (method, step, value) = if by {
+                (format_ident!("{}_{suffix}_by", getter), quote!(n), quote!(n.value()))
+            } else {
+                (format_ident!("{}_{suffix}", getter), quote!(1), quote!(1))
             };
+            let next = if matches!(width, 8 | 16 | 32 | 64) {
+                quote!(old.#operation(#step))
+            } else {
+                quote!(<#ty>::new(old.value().#operation(#value) & ((1u64 << #width) - 1) as #underlying))
+            };
+            let argument = by.then(|| quote!(n: #ty));
+            let signature = match &argument {
+                Some(argument) => quote!(fn #method(&self, #argument) -> &Self),
+                None => quote!(fn #method(&self) -> &Self),
+            };
+            let edit = quote!(let old = register.#getter(); register.#setter(#next););
+            methods.push((signature, store(edit)));
         }
-
-        // bilge arbitrary_int uN values expose `.value()`.
-        return quote! {
-            __fields.push(#framework::RegDumpField::unsigned(
-                stringify!(#field_ident),
-                self.#field_ident().value() as u64,
-                #width_lit,
-            ));
-        };
     }
-
-    quote! {
-        __fields.push(#framework::RegDumpField::debug(
-            stringify!(#field_ident),
-            format!("{:?}", self.#field_ident()),
-        ));
-    }
+    methods
 }
 
-fn simple_type_ident(ty: &Type) -> Option<&Ident> {
-    let Type::Path(path) = ty else {
-        return None;
+/// Statement that appends one field of the value to `__fields`. bilge's
+/// common field types become integers; any other type is dumped as text.
+fn dump_field(getter: &Ident, ty: &Type, framework: &Path) -> Tokens {
+    let text = || quote!(__fields.push(#framework::RegDumpField::debug(stringify!(#getter), format!("{:?}", self.#getter()))););
+    let Some(ident) = last_segment(ty) else {
+        return text();
     };
-    if path.qself.is_some() {
-        return None;
+    let ident = ident.to_string();
+    if ident == "bool" {
+        return quote!(__fields.push(#framework::RegDumpField::boolean(stringify!(#getter), self.#getter())););
     }
-    path.path.segments.last().map(|segment| &segment.ident)
+    match unsigned_width(ty) {
+        Some(width @ (8 | 16 | 32 | 64)) => {
+            quote!(__fields.push(#framework::RegDumpField::unsigned(stringify!(#getter), self.#getter() as u64, #width as u8));)
+        }
+        // `uN` holds its value in `.value()`.
+        Some(width) => {
+            quote!(__fields.push(#framework::RegDumpField::unsigned(stringify!(#getter), self.#getter().value() as u64, #width as u8));)
+        }
+        None => text(),
+    }
 }
 
-/// Return the bit width for fields that support generated wrapping arithmetic.
-///
-/// This deliberately accepts only syntactic unsigned integer field types. It
-/// therefore excludes bool, bilge enums and custom field types without adding
-/// trait bounds that could break otherwise valid `#[easy_regs]` definitions.
-fn unsigned_field_width(ty: &Type) -> Option<u16> {
-    simple_type_ident(ty).and_then(|ident| unsigned_width(&ident.to_string()))
+fn last_segment(ty: &Type) -> Option<&Ident> {
+    match ty {
+        Type::Path(path) if path.qself.is_none() => path.path.segments.last().map(|segment| &segment.ident),
+        _ => None,
+    }
 }
 
-/// Generate the four value expressions used by field inc/dec methods.
-///
-/// Native unsigned fields use their inherent wrapping operations. Non-native
-/// bilge `uN` fields wrap the underlying primitive value, mask it to exactly N
-/// bits, and only then reconstruct `uN`; therefore `new()` never receives an
-/// out-of-range value and cannot panic on arithmetic overflow.
-fn generate_wrapping_field_values(
-    field_ty: &Type,
-    width: u16,
-) -> (
-    proc_macro2::TokenStream,
-    proc_macro2::TokenStream,
-    proc_macro2::TokenStream,
-    proc_macro2::TokenStream,
-) {
-    if matches!(width, 8 | 16 | 32 | 64) {
-        return (
-            quote!(old.wrapping_add(1)),
-            quote!(old.wrapping_add(n)),
-            quote!(old.wrapping_sub(1)),
-            quote!(old.wrapping_sub(n)),
-        );
-    }
-
-    // arbitrary-int/bilge represents uN with the next fitting primitive type.
-    let underlying_ty = match width {
-        1..=7 => quote!(u8),
-        9..=15 => quote!(u16),
-        17..=31 => quote!(u32),
-        33..=63 => quote!(u64),
-        _ => unreachable!("unsigned_width only accepts field widths 1..=64"),
-    };
-    let mask = ((1u128 << width) - 1) as u64;
-
-    (
-        quote!(<#field_ty>::new(
-            old.value().wrapping_add(1) & (#mask as #underlying_ty)
-        )),
-        quote!(<#field_ty>::new(
-            old.value().wrapping_add(n.value()) & (#mask as #underlying_ty)
-        )),
-        quote!(<#field_ty>::new(
-            old.value().wrapping_sub(1) & (#mask as #underlying_ty)
-        )),
-        quote!(<#field_ty>::new(
-            old.value().wrapping_sub(n.value()) & (#mask as #underlying_ty)
-        )),
-    )
-}
-
-fn unsigned_width(name: &str) -> Option<u16> {
-    let digits = name.strip_prefix('u')?;
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let width: u16 = digits.parse().ok()?;
+/// Bit width of a field typed as an unsigned integer, primitive or `uN`.
+fn unsigned_width(ty: &Type) -> Option<u16> {
+    let ident = last_segment(ty)?.to_string();
+    let width = ident.strip_prefix('u')?.parse().ok()?;
     (1..=64).contains(&width).then_some(width)
 }
 
-fn has_easy_skip(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        if !attr.path().is_ident("easy") {
-            return false;
-        }
-        let mut skip = false;
-        let _ = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("skip") {
-                skip = true;
-                Ok(())
-            } else {
-                Err(meta.error("supported easy field option: skip"))
-            }
-        });
-        skip
-    })
-}
-
-
-
-// -----------------------------------------------------------------------------
-// #[register_error] — v8.16 SNAFU located-error helper
-// -----------------------------------------------------------------------------
-
-/// Options accepted by [`register_error`].
-///
-/// The default framework path is `::register_framework`, matching `#[easy_regs]`.
-/// Use `#[register_error(framework = crate)]` only when embedding the framework
-/// source directly into another crate.
-struct RegisterErrorArgs {
-    framework: Path,
-}
-
-impl Default for RegisterErrorArgs {
-    fn default() -> Self {
-        Self {
-            framework: syn::parse_quote!(::register_framework),
-        }
-    }
-}
-
-impl Parse for RegisterErrorArgs {
-    fn parse(input: ParseStream<'_>) -> Result<Self> {
-        if input.is_empty() {
-            return Ok(Self::default());
-        }
-
-        let mut args = Self::default();
-        while !input.is_empty() {
-            let key: Ident = input.parse()?;
-            input.parse::<Token![=]>()?;
-            match key.to_string().as_str() {
-                "framework" => args.framework = input.parse()?,
-                _ => {
-                    return Err(Error::new(
-                        key.span(),
-                        "unknown register_error option; supported: framework = path",
-                    ));
+/// `#[easy(skip)]` on a field. Any other `easy` option is an error.
+fn easy_skip(attrs: &[Attribute]) -> Result<bool> {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("easy"))
+        .try_fold(false, |_, attr| {
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("skip") {
+                    Ok(())
+                } else {
+                    Err(meta.error("supported easy field option: skip"))
                 }
-            }
-
-            if input.peek(Token![,]) {
-                input.parse::<Token![,]>()?;
-            } else if !input.is_empty() {
-                return Err(input.error("expected `,` between register_error options"));
-            }
-        }
-        Ok(args)
-    }
+            })
+            .map(|()| true)
+        })
 }
-/// Make every logical SNAFU error layer automatically carry and display its
-/// source-code location.
+
+// ---------------------------------------------------------------------------
+// #[register_error]
+// ---------------------------------------------------------------------------
+
+/// Makes every logical layer of a `#[derive(Snafu)]` error report where it
+/// was built. It works with the derive instead of replacing it: each
+/// non-`transparent` variant or struct gets a hidden field
 ///
-/// This macro intentionally works *with* `#[derive(Snafu)]` instead of replacing
-/// SNAFU. For every non-`transparent` enum variant (or named/unit error struct)
-/// it injects:
-///
-/// ```ignore
+/// ```text
 /// #[snafu(implicit)]
 /// __rf_location: ::register_framework::snafu::Location
 /// ```
 ///
-/// and appends `"\\n  at {__rf_location}"` to the SNAFU display format.
-/// `transparent` variants are left untouched because they are not a distinct
-/// logical frame in the error chain.
+/// and the format of its `snafu(display(...))` ends with `"\n  at {__rf_location}"`.
+/// The derive also gets `snafu(crate_root(::register_framework::snafu))`, so a
+/// device crate needs no second SNAFU dependency. The attribute has to stand
+/// above the derive for that.
 ///
-/// The macro also injects `#[snafu(crate_root(::register_framework::snafu))]`,
-/// so downstream device crates only need `register-framework`; they do not need
-/// a second direct SNAFU dependency just to satisfy generated derive paths.
+/// ```
+/// use register_framework::{register_error, snafu::prelude::*};
+///
+/// #[register_error]
+/// #[derive(Debug, Snafu)]
+/// enum Error {
+///     #[snafu(display("queue {queue} is full"))]
+///     QueueFull { queue: u32 },
+///     #[snafu(display("unknown register"))]
+///     Unknown,
+/// }
+///
+/// let error = QueueFullSnafu { queue: 3u32 }.build();
+/// assert!(error.to_string().starts_with("queue 3 is full\n  at "));
+/// let error = UnknownSnafu.build();
+/// assert!(error.to_string().starts_with("unknown register\n  at "));
+/// ```
 #[proc_macro_attribute]
 pub fn register_error(args: TokenStream, input: TokenStream) -> TokenStream {
-    let args = parse_macro_input!(args as RegisterErrorArgs);
+    let args = parse_macro_input!(args as FrameworkArgs);
     let mut item = parse_macro_input!(input as Item);
-
+    let framework = &args.framework;
     let result = match &mut item {
-        Item::Enum(item_enum) => expand_register_error_enum(&args, item_enum),
-        Item::Struct(item_struct) => expand_register_error_struct(&args, item_struct),
+        Item::Enum(item) => {
+            let root = ensure_snafu_root(&mut item.attrs, framework);
+            root.and_then(|()| {
+                item.variants.iter_mut().try_for_each(|variant| {
+                    expand_layer(&mut variant.attrs, &mut variant.fields, &variant.ident, framework)
+                })
+            })
+        }
+        Item::Struct(item) => {
+            let root = ensure_snafu_root(&mut item.attrs, framework);
+            root.and_then(|()| expand_layer(&mut item.attrs, &mut item.fields, &item.ident, framework))
+        }
         other => Err(Error::new_spanned(
             other,
             "#[register_error] supports only error enums or structs",
         )),
     };
-
     match result {
         Ok(()) => quote!(#item).into(),
         Err(error) => error.into_compile_error().into(),
     }
 }
 
-fn expand_register_error_enum(args: &RegisterErrorArgs, item: &mut ItemEnum) -> Result<()> {
-    ensure_snafu_crate_root(&mut item.attrs, &args.framework)?;
-    for variant in &mut item.variants {
-        expand_register_error_variant(args, variant)?;
-    }
-    Ok(())
-}
-
-fn expand_register_error_struct(args: &RegisterErrorArgs, item: &mut ItemStruct) -> Result<()> {
-    ensure_snafu_crate_root(&mut item.attrs, &args.framework)?;
-
-    if has_snafu_flag(&item.attrs, "transparent")? {
+/// One error layer: the hidden location field, then its display format.
+fn expand_layer(attrs: &mut Vec<Attribute>, fields: &mut Fields, owner: &Ident, framework: &Path) -> Result<()> {
+    if snafu_metas(attrs)?.any(|meta| meta.path().is_ident("transparent")) {
         return Ok(());
     }
-
-    inject_location_field(&mut item.fields, &args.framework, &item.ident)?;
-    append_location_to_display(&mut item.attrs, &item.ident)?;
-    Ok(())
-}
-
-fn expand_register_error_variant(args: &RegisterErrorArgs, variant: &mut Variant) -> Result<()> {
-    if has_snafu_flag(&variant.attrs, "transparent")? {
-        return Ok(());
-    }
-
-    inject_location_field(&mut variant.fields, &args.framework, &variant.ident)?;
-    append_location_to_display(&mut variant.attrs, &variant.ident)?;
-    Ok(())
-}
-
-fn inject_location_field(fields: &mut Fields, framework: &Path, owner: &Ident) -> Result<()> {
-    let field: syn::Field = syn::Field::parse_named.parse2(quote! {
-        #[snafu(implicit)]
-        __rf_location: #framework::snafu::Location
-    })?;
-
+    let location = quote!(#framework::snafu::Location);
     match fields {
         Fields::Named(named) => {
-            if named.named.iter().any(|field| {
-                field.ident.as_ref().is_some_and(|ident| ident == "__rf_location")
-            }) {
+            if named
+                .named
+                .iter()
+                .any(|field| field.ident.as_ref().is_some_and(|ident| ident == "__rf_location"))
+            {
                 return Err(Error::new_spanned(
                     owner,
                     "#[register_error] reserves the field name `__rf_location`",
                 ));
             }
-            named.named.push(field);
+            named
+                .named
+                .push(parse_quote!(#[snafu(implicit)] __rf_location: #location));
         }
-        Fields::Unit => {
-            let mut named = Punctuated::new();
-            named.push(field);
-            *fields = Fields::Named(syn::FieldsNamed {
-                brace_token: syn::token::Brace::default(),
-                named,
-            });
-        }
+        Fields::Unit => *fields = Fields::Named(parse_quote!({ #[snafu(implicit)] __rf_location: #location })),
         Fields::Unnamed(_) => {
             return Err(Error::new_spanned(
                 owner,
-                "#[register_error] does not inject fields into tuple variants/structs; convert this error layer to named fields, or mark a pure wrapper #[snafu(transparent)]",
+                "#[register_error] does not inject fields into tuple variants or structs; use named fields, \
+                 or mark a pure wrapper #[snafu(transparent)]",
             ));
         }
     }
+    append_location_to_display(attrs, owner)
+}
 
+/// Adds `crate_root` to the `snafu` attribute unless the layer sets one.
+fn ensure_snafu_root(attrs: &mut Vec<Attribute>, framework: &Path) -> Result<()> {
+    if snafu_metas(attrs)?.any(|meta| meta.path().is_ident("crate_root")) {
+        return Ok(());
+    }
+    attrs.push(parse_quote!(#[snafu(crate_root(#framework::snafu))]));
     Ok(())
 }
 
-fn ensure_snafu_crate_root(attrs: &mut Vec<Attribute>, framework: &Path) -> Result<()> {
-    for attr in attrs.iter() {
-        if !attr.path().is_ident("snafu") {
-            continue;
-        }
-        let Meta::List(list) = &attr.meta else {
-            continue;
-        };
-        let metas: Punctuated<Meta, Token![,]> =
-            list.parse_args_with(Punctuated::parse_terminated)?;
-        if metas.iter().any(|meta| meta.path().is_ident("crate_root")) {
-            return Ok(());
-        }
-    }
-
-    attrs.push(syn::parse_quote!(
-        #[snafu(crate_root(#framework::snafu))]
-    ));
-    Ok(())
+/// The options of every `#[snafu(...)]` attribute.
+fn snafu_metas(attrs: &[Attribute]) -> Result<impl Iterator<Item = Meta> + '_> {
+    let metas = attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("snafu"))
+        .filter_map(|attr| match &attr.meta {
+            Meta::List(list) => Some(list),
+            _ => None,
+        })
+        .map(|list| list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(metas.into_iter().flatten())
 }
 
-fn has_snafu_flag(attrs: &[Attribute], name: &str) -> Result<bool> {
-    for attr in attrs {
-        if !attr.path().is_ident("snafu") {
-            continue;
-        }
-        let Meta::List(list) = &attr.meta else {
-            continue;
-        };
-        let metas: Punctuated<Meta, Token![,]> =
-            list.parse_args_with(Punctuated::parse_terminated)?;
-        if metas.iter().any(|meta| meta.path().is_ident(name)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Append the hidden location field to the first `snafu(display(...))` format
-/// string. If the layer has no explicit display, create a stable default using
-/// the variant/struct name plus location.
+/// Appends the location to the first `snafu(display(...))` of the layer, or
+/// adds a display named after the layer when there is none.
 fn append_location_to_display(attrs: &mut Vec<Attribute>, owner: &Ident) -> Result<()> {
     let mut found = false;
-
-    for attr in attrs.iter_mut() {
-        if !attr.path().is_ident("snafu") {
-            continue;
-        }
-
-        let Meta::List(snafu_list) = &mut attr.meta else {
+    for attr in attrs.iter_mut().filter(|attr| attr.path().is_ident("snafu")) {
+        let Meta::List(snafu) = &mut attr.meta else {
             continue;
         };
-        let mut metas: Punctuated<Meta, Token![,]> =
-            snafu_list.parse_args_with(Punctuated::parse_terminated)?;
+        let mut metas: Punctuated<Meta, Token![,]> = snafu.parse_args_with(Punctuated::parse_terminated)?;
         let mut changed = false;
-
-        for meta in metas.iter_mut() {
-            let Meta::List(display_list) = meta else {
+        for meta in &mut metas {
+            let Meta::List(display) = meta else {
                 continue;
             };
-            if !display_list.path.is_ident("display") {
+            if !display.path.is_ident("display") {
                 continue;
             }
             if found {
@@ -695,53 +499,38 @@ fn append_location_to_display(attrs: &mut Vec<Attribute>, owner: &Ident) -> Resu
                     "#[register_error] found more than one snafu(display(...)) on the same error layer",
                 ));
             }
-
-            let mut args: Punctuated<Expr, Token![,]> =
-                display_list.parse_args_with(Punctuated::parse_terminated)?;
-            let Some(first) = args.first_mut() else {
-                return Err(Error::new_spanned(
-                    &*display_list,
-                    "snafu(display(...)) must start with a string literal for #[register_error]",
-                ));
-            };
-
-            let Expr::Lit(expr_lit) = first else {
-                return Err(Error::new_spanned(
-                    first,
-                    "#[register_error] requires the first snafu(display(...)) argument to be a string literal",
-                ));
-            };
-            let Lit::Str(lit) = &mut expr_lit.lit else {
-                return Err(Error::new_spanned(
-                    &expr_lit.lit,
-                    "#[register_error] requires the first snafu(display(...)) argument to be a string literal",
-                ));
-            };
-
-            let suffix = "\n  at {__rf_location}";
-            let value = lit.value();
-            if !value.contains("{__rf_location}") {
-                *lit = syn::LitStr::new(&(value + suffix), lit.span());
-            }
-            display_list.tokens = args.to_token_stream();
+            locate_display(display)?;
             found = true;
             changed = true;
         }
-
         if changed {
-            snafu_list.tokens = metas.to_token_stream();
+            snafu.tokens = metas.to_token_stream();
         }
     }
-
     if !found {
-        let default = syn::LitStr::new(
-            &format!("{}\n  at {{__rf_location}}", owner),
-            owner.span(),
-        );
-        attrs.push(syn::parse_quote!(
-            #[snafu(display(#default))]
-        ));
+        let format = LitStr::new(&format!("{}\n  at {{__rf_location}}", owner), owner.span());
+        attrs.push(parse_quote!(#[snafu(display(#format))]));
     }
+    Ok(())
+}
 
+/// Ends the format string of one `snafu(display(...))` with the location.
+fn locate_display(display: &mut MetaList) -> Result<()> {
+    let literal = "snafu(display(...)) must start with a string literal for #[register_error]";
+    let mut args: Punctuated<Expr, Token![,]> = display.parse_args_with(Punctuated::parse_terminated)?;
+    let Some(first) = args.first_mut() else {
+        return Err(Error::new_spanned(&*display, literal));
+    };
+    let Expr::Lit(expr) = &mut *first else {
+        return Err(Error::new_spanned(&*first, literal));
+    };
+    let Lit::Str(lit) = &mut expr.lit else {
+        return Err(Error::new_spanned(&expr.lit, literal));
+    };
+    let value = lit.value();
+    if !value.contains("{__rf_location}") {
+        *lit = LitStr::new(&(value + "\n  at {__rf_location}"), lit.span());
+    }
+    display.tokens = args.to_token_stream();
     Ok(())
 }

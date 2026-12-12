@@ -17,14 +17,15 @@ use crate::callback::{
     condition_callback, coordinate_resolver_callback, identity_resolver_callback, index_resolver_callback, pre_access_callback, try_pre_access_callback,
     CtxPtr, ConditionCallback, IdentityResolverCallback, IndexResolverCallback, PreAccessCallback,
 };
-use crate::decoder::{entity_mut, AliasEntry, FormulaDecoder};
+use crate::decoder::{entity_mut, AliasEntry, FormulaDecoder, Rules};
 use crate::access_info::MappedIndexSite;
+use crate::dsl::{join_name, EntityDesc, FieldDesc, RegScope};
 use crate::entity::{
-    AccessGroupPlan, Coordinate, Derivation, EntityArena, EntityState, NodePtr, PlanDerivation, RegDesc, RegView, SingleIndexPlan,
+    AccessGroupPlan, Condition, Coordinate, Derivation, EntityArena, EntityState, NodePtr, PlanDerivation, RegDesc, RegView, Resolver,
+    SingleIndexPlan,
 };
-use crate::entity::{Condition as PlanCondition, Resolver as PlanResolver};
 use crate::types::*;
-use crate::view::{compile_layout, AddressSpace, EntityBundle, install_default_layout};
+use crate::view::{compile_layout, AddressSpace, EntityBundle, EntityRef, install_default_layout};
 
 // hlog 3.2.1 raw-handle API. The logger belongs to the hlog registry and
 // outlives the map; nothing here clones or frees it.
@@ -40,6 +41,18 @@ extern "C" {
         line: u32,
         message: *const u8,
         message_len: usize,
+    ) -> i32;
+    pub(crate) fn hlog_hexdump_ex(
+        logger: *const c_void,
+        level: u32,
+        function: *const u8,
+        function_len: usize,
+        file: *const u8,
+        file_len: usize,
+        line: u32,
+        data: *const u8,
+        data_len: usize,
+        format: u32,
     ) -> i32;
 }
 
@@ -66,7 +79,6 @@ pub(crate) struct IdentityWindow {
     pub domain: u32,
     pub mode: IdentityRemapMode,
     /// Name of the identity family, reported by diagnostics.
-    #[allow(dead_code)]
     pub name: String,
     /// Index into `MapCore::identity_slots`.
     pub resolver: Option<u32>,
@@ -102,8 +114,7 @@ macro_rules! slot {
             pub callback: Option<$callback>,
             /// The layout requires a binding before finish.
             pub required: bool,
-            /// The device announced a late binding; reported by diagnostics (M1b).
-            #[allow(dead_code)]
+            /// The device announced a late binding; reported by diagnostics.
             pub deferred: bool,
         }
     };
@@ -150,17 +161,19 @@ pub(crate) struct PreChain {
     pub steps: Vec<(u32, Rc<str>)>,
 }
 
-/// One window of the installed layout, for reports. Only `base`, `size` and
-/// `name` are read so far; the rest is for `diagnostics` (M1b).
-#[allow(dead_code)]
+/// One window of the installed layout, for reports.
 pub(crate) struct LayoutScope {
     pub base: u64,
     pub size: u64,
     pub name: String,
-    pub instance: Option<u32>,
     pub parent: Option<usize>,
     pub reserved: bool,
-    pub mapping: bool,
+    /// Priority the window itself declares.
+    pub priority: i32,
+    /// `(count, stride, index)` inside a repeated family.
+    pub repeat: Option<(u64, u64, u64)>,
+    /// Registers a mapping window exposes, and the reset scope of their storage.
+    pub target: Option<(String, ResetScopeKind)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -416,26 +429,51 @@ impl MapCore {
 // ---------------------------------------------------------------------------
 
 impl MapCore {
-    /// Creates the registers of one entity. Either every register exists
-    /// afterwards, or none does.
-    pub(crate) fn instantiate(&mut self, descs: &[RegDesc], instance: Option<u32>) -> Result<Vec<NodePtr>, Error> {
+    /// Creates the registers of one entity from a descriptor table and
+    /// installs its access groups. `scope` places the entity inside its device
+    /// (see [`RegScope`]). Either everything exists afterwards, or nothing does.
+    pub(crate) fn instantiate_entity(&mut self, scope: &RegScope, desc: &EntityDesc) -> Result<Vec<NodePtr>, Error> {
+        self.mutable_layout()?;
+        let before = self.arena.len();
+        let nodes = self.instantiate(
+            desc.registers,
+            &scope.name,
+            scope.instance,
+            scope.reset.unwrap_or(self.default_scope),
+        )?;
+        for group in desc.groups {
+            let group = group.describe(desc.registers, &nodes, self).and_then(|group| self.install_group(group));
+            if let Err(error) = group {
+                self.arena.truncate(before);
+                return Err(error);
+            }
+        }
+        Ok(nodes)
+    }
+
+    /// Creates the registers listed in `descs`. Their names start with
+    /// `prefix` below the map's own name.
+    pub(crate) fn instantiate(
+        &mut self,
+        descs: &[RegDesc],
+        prefix: &str,
+        instance: Option<u32>,
+        scope: ResetScope,
+    ) -> Result<Vec<NodePtr>, Error> {
         self.mutable_layout()?;
         if self.formula.is_some() {
             return Err(Error::configuration("register layout is installed"));
         }
         let (before, owner) = (self.arena.len(), self as *mut MapCore);
+        let path = join_name(&self.name_prefix, prefix);
         let mut nodes = Vec::with_capacity(descs.len());
         for (added, desc) in descs.iter().enumerate() {
-            let name = if self.name_prefix.is_empty() {
-                desc.name.to_owned()
-            } else {
-                format!("{}.{}", self.name_prefix, desc.name)
-            };
+            let name = join_name(&path, desc.name);
             let created = EntityState::create(
                 desc,
                 name,
                 instance,
-                self.default_scope,
+                scope,
                 owner,
                 (before + added) as u32,
                 self.size,
@@ -470,6 +508,7 @@ impl MapCore {
         decoder.prepare_fast_paths(self);
         self.formula = Some(decoder);
         self.finalized = true;
+        crate::diagnostics::emit_finish_logs(self);
         Ok(())
     }
 
@@ -514,7 +553,7 @@ impl MapCore {
 /// [`finish`](Self::finish). Every entry point receives the context, so the
 /// map never stores it and the engine is compiled once for all devices.
 pub struct RegisterMap<Ctx: 'static = ()> {
-    core: Box<MapCore>,
+    pub(crate) core: Box<MapCore>,
     marker: PhantomData<fn(Ctx)>,
 }
 
@@ -532,6 +571,13 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
         })
     }
 
+    /// Creates the registers and access groups of one entity from a static
+    /// descriptor table, as the `reg_entity!` macro emits. Prefer the macro.
+    #[doc(hidden)]
+    pub fn instantiate_entity(&mut self, scope: &RegScope, desc: &EntityDesc) -> Result<Vec<EntityRef>, Error> {
+        Ok(self.core.instantiate_entity(scope, desc)?.into_iter().map(|node| EntityRef { node }).collect())
+    }
+
     /// Creates one register and returns a typed view of its elements. `RANK`
     /// is the number of array dimensions declared by `desc`.
     pub fn create_reg<T: RegisterValue, const RANK: usize>(
@@ -545,7 +591,8 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
                 desc.name
             )));
         }
-        let node = self.core.instantiate(&[desc], instance)?[0];
+        let scope = self.core.default_scope;
+        let node = self.core.instantiate(&[desc], "", instance, scope)?[0];
         // SAFETY: `node` was created for `T` and rank `RANK` above.
         Ok(unsafe { RegView::from_node(node) })
     }
@@ -558,7 +605,14 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
 
     /// Installs an explicit address space in place of the default layout.
     pub fn apply_layout(&mut self, space: &AddressSpace) -> Result<(), Error> {
-        compile_layout(&mut self.core, space.root(), false)
+        compile_layout(&mut self.core, space.root(), false, Rules::Dynamic)
+    }
+
+    /// Installs the layout a device declared next to its registers. Declared
+    /// layouts follow the stricter rules of the C++ static installer: registers
+    /// never shadow one another and a reserve of any priority is accepted.
+    pub fn apply_declared_layout(&mut self, space: &AddressSpace) -> Result<(), Error> {
+        compile_layout(&mut self.core, space.root(), false, Rules::Declared)
     }
 
     /// Size of the guest address space views are placed in.
@@ -582,11 +636,6 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
     /// Names of the registers in creation order.
     pub fn entity_names(&self) -> Vec<String> {
         self.core.entities().map(|node| node.name.clone()).collect()
-    }
-
-    /// Warnings produced while validating the layout, such as shadowed registers.
-    pub fn layout_warnings(&self) -> &[LayoutWarning] {
-        &self.core.warnings
     }
 
     /// `(views, distinct word tables, view words)` of the installed decoder.
@@ -1014,63 +1063,188 @@ impl<B: EntityBundle, Ctx: 'static> RegisterBank<B, Ctx> {
     }
 }
 
-/// Truncates a coordinate to the value type of its field.
-fn narrow<V: RegisterRaw>(coordinate: u32) -> RegData {
-    V::from_reg_data(RegData::from(coordinate)).into_reg_data()
-}
-
 // ---------------------------------------------------------------------------
 // Access groups
 // ---------------------------------------------------------------------------
 
-enum ConditionDecl {
+/// Type-erased access group ready to install: its members and its plan.
+pub(crate) struct GroupSpec<'a> {
+    pub name: &'a str,
+    pub members: Vec<NodePtr>,
+    pub coordinates: Vec<Coordinate>,
+    pub derivations: Vec<PlanDerivation>,
+}
+
+/// One index derivation as declared, before a resolver slot is bound.
+pub(crate) struct DerivationDecl {
+    /// Coordinate the logical index comes from; the group's first one by default.
+    pub source: Option<FieldDesc>,
+    pub output: FieldDesc,
+    pub condition: Option<ConditionDecl>,
+    pub resolver: Option<ResolverDecl>,
+    /// Coordinate taken when the condition fails; without one the logical
+    /// index passes through.
+    pub fallback: Option<FieldDesc>,
+    pub passthrough: bool,
+    pub metadata_only: bool,
+}
+
+pub(crate) enum ConditionDecl {
     IdentityDomain(u32),
     Callback(ConditionCallback),
 }
 
-enum ResolverDecl {
-    Slot((FieldKeyId, &'static str)),
+pub(crate) enum ResolverDecl {
+    Slot(FieldDesc),
     Inline(IndexResolverCallback),
+}
+
+/// Condition holding while the access carries an identity of `domain`.
+pub(crate) fn identity_domain_condition(domain: u32) -> Condition {
+    Condition {
+        callback: condition_callback(move |_: &mut (), info: &RegAccessInfo| {
+            Ok(info.identity_domain() == Some(domain))
+        }),
+    }
+}
+
+impl DerivationDecl {
+    /// Binds the resolver slot of a keyed resolver and erases the condition.
+    /// `source` is the coordinate the logical index comes from.
+    pub(crate) fn resolve(self, source: FieldDesc, core: &mut MapCore) -> PlanDerivation {
+        let (condition, condition_domain) = match self.condition {
+            Some(ConditionDecl::IdentityDomain(domain)) => (Some(identity_domain_condition(domain)), Some(domain)),
+            Some(ConditionDecl::Callback(callback)) => (Some(Condition { callback }), None),
+            None => (None, None),
+        };
+        let (resolver, resolver_name) = match self.resolver {
+            Some(ResolverDecl::Slot(key)) => {
+                let slot = core.index_slot(key.id, key.name);
+                core.require_index_slot(slot);
+                (Resolver::Slot(slot), Some(key.name))
+            }
+            Some(ResolverDecl::Inline(callback)) => (Resolver::Inline(Box::new(callback)), None),
+            None => (Resolver::Slot(u32::MAX), None),
+        };
+        PlanDerivation {
+            source,
+            output: self.output,
+            condition,
+            condition_domain,
+            resolver,
+            resolver_name,
+            fallback: self.fallback,
+            passthrough: self.passthrough,
+            metadata_only: self.metadata_only,
+        }
+    }
+}
+
+impl MapCore {
+    /// Installs a group on its members. A group with one plain coordinate and
+    /// one keyed, unconditional resolver runs on the mapped fast path. An
+    /// invalid plan changes nothing.
+    pub(crate) fn install_group(&mut self, group: GroupSpec<'_>) -> Result<(), Error> {
+        self.mutable_bindings()?;
+        let invalid = |what: &str| Error::configuration(format!("access group {}: {what}", group.name));
+        if group.members.is_empty() {
+            return Err(invalid("has no member"));
+        }
+        for derivation in &group.derivations {
+            if !group.coordinates.iter().any(|coordinate| coordinate.key.id == derivation.source.id) {
+                return Err(invalid("a derivation has no source coordinate"));
+            }
+            match &derivation.resolver {
+                Resolver::Slot(u32::MAX) => return Err(invalid("a derivation has no resolver")),
+                _ => {}
+            }
+        }
+        // `(resolver slot, metadata only)` of the fast plan, if there is one.
+        let single = match (group.coordinates.as_slice(), group.derivations.as_slice()) {
+            ([coordinate], [derivation]) if !coordinate.identity && derivation.condition.is_none() => match derivation.resolver {
+                Resolver::Slot(slot) => Some((slot, derivation.metadata_only)),
+                Resolver::Inline(_) => None,
+            },
+            _ => None,
+        };
+        let GroupSpec {
+            name,
+            members,
+            coordinates,
+            derivations,
+        } = group;
+        let plan = Rc::new(AccessGroupPlan {
+            name: Rc::from(name),
+            coordinates,
+            derivations,
+        });
+        for node in members {
+            // SAFETY: the map is being configured and no other reference to
+            // the node exists.
+            let register = unsafe { entity_mut(node) };
+            if let Some((slot, metadata_only)) = single {
+                let (coordinate, derivation) = (&plan.coordinates[0], &plan.derivations[0]);
+                if usize::from(coordinate.dimension) >= usize::from(register.rank) {
+                    return Err(invalid("coordinate dimension outside rank"));
+                }
+                let dimension = usize::from(coordinate.dimension);
+                register.single_index = Some(Box::new(SingleIndexPlan {
+                    site: MappedIndexSite {
+                        source: coordinate.key.id,
+                        output: derivation.output.id,
+                        source_name: coordinate.key.name,
+                        output_name: derivation.output.name,
+                        dimension: coordinate.dimension,
+                    },
+                    extent: register.dims[dimension],
+                    coefficient: register.multipliers[dimension],
+                    resolver: slot,
+                    metadata_only,
+                }));
+            }
+            register.derivations.push(Derivation {
+                name: Rc::clone(&plan.name),
+                plan: Rc::clone(&plan),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// One derivation of the element index of an access group. Build it with
 /// [`map_index`].
 pub struct DerivationBuilder<Ctx: 'static> {
-    source: Option<FieldKeyId>,
-    output: (FieldKeyId, &'static str),
-    condition: Option<ConditionDecl>,
-    resolver: Option<ResolverDecl>,
-    passthrough: bool,
-    fallback: Option<FieldKeyId>,
-    metadata_only: bool,
+    decl: DerivationDecl,
     marker: PhantomData<fn(Ctx)>,
 }
 
 /// Derives the element index into the access field `output`.
 pub fn map_index<Out: 'static, Ctx: 'static>(output: FieldKey<Out, u32>) -> DerivationBuilder<Ctx> {
     DerivationBuilder {
-        source: None,
-        output: (output.id(), output.name),
-        condition: None,
-        resolver: None,
-        passthrough: false,
-        fallback: None,
-        metadata_only: false,
+        decl: DerivationDecl {
+            source: None,
+            output: FieldDesc::key(&output),
+            condition: None,
+            resolver: None,
+            fallback: None,
+            passthrough: false,
+            metadata_only: false,
+        },
         marker: PhantomData,
     }
 }
 
 impl<Ctx: 'static> DerivationBuilder<Ctx> {
     /// Takes the logical index from the access field `source`. Without one,
-    /// the logical index is the resolved identity.
+    /// the logical index is the group's first coordinate.
     pub fn from<Tag: 'static, V: RegisterRaw>(mut self, source: FieldKey<Tag, V>) -> Self {
-        self.source = Some(source.id());
+        self.decl.source = Some(FieldDesc::key(&source));
         self
     }
 
     /// Applies only to accesses that carry an identity of `domain`.
     pub fn when_identity_domain(mut self, domain: u32) -> Self {
-        self.condition = Some(ConditionDecl::IdentityDomain(domain));
+        self.decl.condition = Some(ConditionDecl::IdentityDomain(domain));
         self
     }
 
@@ -1079,13 +1253,13 @@ impl<Ctx: 'static> DerivationBuilder<Ctx> {
     where
         F: Fn(&mut Ctx, &RegAccessInfo) -> Result<bool, Error> + 'static,
     {
-        self.condition = Some(ConditionDecl::Callback(condition_callback(condition)));
+        self.decl.condition = Some(ConditionDecl::Callback(condition_callback(condition)));
         self
     }
 
     /// Resolves through the index resolver bound to `key` on the map.
     pub fn using_resolver<Tag: 'static>(mut self, key: FieldKey<Tag, u32>) -> Self {
-        self.resolver = Some(ResolverDecl::Slot((key.id(), key.name)));
+        self.decl.resolver = Some(ResolverDecl::Slot(FieldDesc::key(&key)));
         self
     }
 
@@ -1094,27 +1268,27 @@ impl<Ctx: 'static> DerivationBuilder<Ctx> {
     where
         F: Fn(&mut Ctx, &RegAccessInfo) -> Result<u32, Error> + 'static,
     {
-        self.resolver = Some(ResolverDecl::Inline(index_resolver_callback(resolver)));
+        self.decl.resolver = Some(ResolverDecl::Inline(index_resolver_callback(resolver)));
         self
     }
 
     /// Keeps the logical index when the condition fails.
     pub fn otherwise_passthrough(mut self) -> Self {
-        self.passthrough = true;
-        self.fallback = None;
+        self.decl.passthrough = true;
+        self.decl.fallback = None;
         self
     }
 
     /// Takes the index of the access field `fallback` when the condition fails.
     pub fn otherwise<Tag: 'static>(mut self, fallback: FieldKey<Tag, u32>) -> Self {
-        self.fallback = Some(fallback.id());
-        self.passthrough = false;
+        self.decl.fallback = Some(FieldDesc::key(&fallback));
+        self.decl.passthrough = false;
         self
     }
 
     /// Publishes the derived index as an access field without moving the element.
     pub fn metadata_only(mut self) -> Self {
-        self.metadata_only = true;
+        self.decl.metadata_only = true;
         self
     }
 }
@@ -1123,8 +1297,10 @@ impl<Ctx: 'static> DerivationBuilder<Ctx> {
 /// access. Members share one type-erased plan.
 pub struct AccessGroup<'a, Ctx: 'static> {
     core: &'a mut MapCore,
-    plan: AccessGroupPlan,
+    name: String,
     members: Vec<NodePtr>,
+    coordinates: Vec<Coordinate>,
+    derivations: Vec<DerivationDecl>,
     marker: PhantomData<fn(Ctx)>,
 }
 
@@ -1134,12 +1310,10 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
         self.core.mutable_bindings()?;
         Ok(AccessGroup {
             core: &mut self.core,
-            plan: AccessGroupPlan {
-                name: Rc::from(name),
-                coordinates: Vec::new(),
-                derivations: Vec::new(),
-            },
+            name: name.to_owned(),
             members: Vec::new(),
+            coordinates: Vec::new(),
+            derivations: Vec::new(),
             marker: PhantomData,
         })
     }
@@ -1155,11 +1329,9 @@ impl<Ctx: 'static> AccessGroup<'_, Ctx> {
     /// Publishes the element's coordinate along `dimension` as access field
     /// `key`. A key narrower than `u32` truncates the coordinate.
     pub fn coordinate<Tag: 'static, V: RegisterRaw>(mut self, key: FieldKey<Tag, V>, dimension: u8) -> Self {
-        self.plan.coordinates.push(Coordinate {
-            key: key.id(),
-            name: key.name,
+        self.coordinates.push(Coordinate {
+            key: FieldDesc::key(&key),
             dimension,
-            convert: (TypeId::of::<V>() != TypeId::of::<u32>()).then_some(narrow::<V>),
             identity: false,
         });
         self
@@ -1167,11 +1339,9 @@ impl<Ctx: 'static> AccessGroup<'_, Ctx> {
 
     /// Publishes the resolved identity as access field `key`.
     pub fn identity<Tag: 'static>(mut self, key: FieldKey<Tag, u32>) -> Self {
-        self.plan.coordinates.push(Coordinate {
-            key: key.id(),
-            name: key.name,
+        self.coordinates.push(Coordinate {
+            key: FieldDesc::key(&key),
             dimension: u8::MAX,
-            convert: None,
             identity: true,
         });
         self
@@ -1179,100 +1349,36 @@ impl<Ctx: 'static> AccessGroup<'_, Ctx> {
 
     /// Adds a derivation of the element index.
     pub fn derive(mut self, derivation: DerivationBuilder<Ctx>) -> Self {
-        // Without an explicit source the derivation reads the group's first coordinate.
-        let source = derivation
-            .source
-            .or_else(|| self.plan.coordinates.first().map(|coordinate| coordinate.key));
-        self.plan.derivations.push(PlanDerivation {
-            source: source.unwrap_or_else(|| TypeId::of::<()>()),
-            output: derivation.output.0,
-            output_name: derivation.output.1,
-            condition: derivation.condition.map(|condition| match condition {
-                ConditionDecl::IdentityDomain(domain) => PlanCondition {
-                    callback: condition_callback(move |_: &mut (), info: &RegAccessInfo| {
-                        Ok(info.identity_domain() == Some(domain))
-                    }),
-                },
-                ConditionDecl::Callback(callback) => PlanCondition { callback },
-            }),
-            resolver: match derivation.resolver {
-                Some(ResolverDecl::Slot((key, name))) => {
-                    let slot = self.core.index_slot(key, name);
-                    self.core.require_index_slot(slot);
-                    PlanResolver::Slot(slot)
-                }
-                Some(ResolverDecl::Inline(callback)) => PlanResolver::Inline(Box::new(callback)),
-                None => PlanResolver::Slot(u32::MAX),
-            },
-            fallback: derivation.fallback,
-            passthrough: derivation.passthrough,
-            metadata_only: derivation.metadata_only,
-        });
+        self.derivations.push(derivation.decl);
         self
     }
 
-    /// Installs the group on its members. A group with one plain coordinate and
-    /// one keyed, unconditional resolver runs on the mapped fast path.
+    /// Installs the group on its members.
     pub fn install(self) -> Result<(), Error> {
         let Self {
             core,
-            mut plan,
+            name,
             members,
+            coordinates,
+            derivations,
             ..
         } = self;
-        core.mutable_bindings()?;
-        let name = plan.name.clone();
-        let invalid = move |what: &str| Error::configuration(format!("access group {name}: {what}"));
-        if members.is_empty() {
-            return Err(invalid("has no member"));
-        }
-        for derivation in &mut plan.derivations {
-            if !plan.coordinates.iter().any(|coordinate| coordinate.key == derivation.source) {
+        let first = coordinates.first().map(|coordinate| coordinate.key);
+        let invalid = |what: &str| Error::configuration(format!("access group {name}: {what}"));
+        let name = name.as_str();
+        let mut plan = Vec::with_capacity(derivations.len());
+        for mut derivation in derivations {
+            derivation.source = derivation.source.or(first);
+            let Some(source) = derivation.source else {
                 return Err(invalid("a derivation has no source coordinate"));
-            }
-            match &mut derivation.resolver {
-                PlanResolver::Slot(u32::MAX) => return Err(invalid("a derivation has no resolver")),
-                _ => {}
-            }
+            };
+            plan.push(derivation.resolve(source, core));
         }
-        // `(resolver slot, metadata only)` of the fast plan, if there is one.
-        let single = match (plan.coordinates.as_slice(), plan.derivations.as_slice()) {
-            ([coordinate], [derivation]) if !coordinate.identity && derivation.condition.is_none() => match derivation.resolver {
-                PlanResolver::Slot(slot) => Some((slot, derivation.metadata_only)),
-                PlanResolver::Inline(_) => None,
-            },
-            _ => None,
-        };
-        let plan = Rc::new(plan);
-        for node in members {
-            // SAFETY: the map is being configured and no other reference to
-            // the node exists.
-            let register = unsafe { entity_mut(node) };
-            if let Some((slot, metadata_only)) = single {
-                let (coordinate, derivation) = (&plan.coordinates[0], &plan.derivations[0]);
-                if usize::from(coordinate.dimension) >= usize::from(register.rank) {
-                    return Err(invalid("coordinate dimension outside rank"));
-                }
-                let dimension = usize::from(coordinate.dimension);
-                register.single_index = Some(Box::new(SingleIndexPlan {
-                    site: MappedIndexSite {
-                        source: coordinate.key,
-                        output: derivation.output,
-                        source_name: coordinate.name,
-                        output_name: derivation.output_name,
-                        dimension: coordinate.dimension,
-                    },
-                    extent: register.dims[dimension],
-                    coefficient: register.multipliers[dimension],
-                    resolver: slot,
-                    metadata_only,
-                }));
-            }
-            register.derivations.push(Derivation {
-                name: plan.name.clone(),
-                plan: Rc::clone(&plan),
-            });
-        }
-        Ok(())
+        core.install_group(GroupSpec {
+            name,
+            members,
+            coordinates,
+            derivations: plan,
+        })
     }
 }

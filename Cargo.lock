@@ -38,6 +38,7 @@ dependencies = [
  "bilge",
  "proc-macro2",
  "quote",
+ "register-framework",
  "syn",
 ]
 

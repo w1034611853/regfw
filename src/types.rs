@@ -780,12 +780,18 @@ impl_typed_get!(8 => (u32, u32, u32, u32, u32, u32, u32, u32));
 pub type FieldKeyId = TypeId;
 
 /// Zero-sized typed key for an access field. Create keys with [`reg_access_fields!`](crate::reg_access_fields).
-pub struct FieldKey<Tag, V = u32> {
+///
+/// `V` is the field's value type: a key narrower than `u32` truncates the
+/// value published under it.
+pub struct FieldKey<Tag, V: RegisterRaw = u32> {
     pub name: &'static str,
     marker: PhantomData<fn() -> (Tag, V)>,
 }
 
-impl<Tag: 'static, V> FieldKey<Tag, V> {
+impl<Tag: 'static, V: RegisterRaw> FieldKey<Tag, V> {
+    /// Value width of the key.
+    pub const BITS: usize = V::BITS;
+
     pub const fn new(name: &'static str) -> Self {
         Self {
             name,
@@ -793,19 +799,18 @@ impl<Tag: 'static, V> FieldKey<Tag, V> {
         }
     }
 
-    #[inline(always)]
-    pub fn id(&self) -> FieldKeyId {
+    pub const fn id(&self) -> FieldKeyId {
         TypeId::of::<Tag>()
     }
 }
 
-impl<Tag, V> Clone for FieldKey<Tag, V> {
+impl<Tag, V: RegisterRaw> Clone for FieldKey<Tag, V> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<Tag, V> Copy for FieldKey<Tag, V> {}
-impl<Tag, V> fmt::Debug for FieldKey<Tag, V> {
+impl<Tag, V: RegisterRaw> Copy for FieldKey<Tag, V> {}
+impl<Tag, V: RegisterRaw> fmt::Debug for FieldKey<Tag, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name)
     }
@@ -825,8 +830,7 @@ impl<Tag: 'static> PreAccessKey<Tag> {
         }
     }
 
-    #[inline(always)]
-    pub fn id(&self) -> FieldKeyId {
+    pub const fn id(&self) -> FieldKeyId {
         TypeId::of::<Tag>()
     }
 }
@@ -1427,7 +1431,7 @@ pub struct SnapshotSchema {
     pub slots: Vec<SnapshotLayoutDesc>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SnapshotTransactionState {
     pub element: u64,
     pub has_read_snapshot: bool,
@@ -1437,6 +1441,9 @@ pub struct SnapshotTransactionState {
     pub read_snapshot: Vec<RegData>,
     pub write_pending: Vec<RegData>,
     pub write_mask: Vec<RegData>,
+    /// Byte window `(offset, size)` a latching read mode armed for the next
+    /// beat; its bits are in `read_snapshot`.
+    pub latch: Option<(u32, u8)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]

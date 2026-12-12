@@ -6,10 +6,13 @@
 //! fault is recorded and reported when the layout is applied.
 
 use std::collections::HashMap;
+use std::ptr;
 use std::rc::Rc;
 
 use crate::callback::{pre_access_callback, shared_pre_access, try_pre_access_callback, PreAccessCallback};
-use crate::decoder::{entity, entity_mut, intern_array, Binding, ElementRecord, FormulaArraySpec, FormulaDecoder, Mount, NONE, Reserve, Scope, MAX_REDIRECT_TARGETS};
+use crate::decoder::{
+    entity, entity_mut, intern_array, Binding, ElementRecord, FormulaArraySpec, FormulaDecoder, Mount, NONE, Reserve, Rules, Scope, MAX_REDIRECT_TARGETS,
+};
 use crate::entity::{NodePtr, RegView};
 use crate::access_info::RegAccessInfo;
 use crate::map_core::{IdentityWindow, LayoutScope, MapCore};
@@ -57,6 +60,24 @@ impl EntityRef {
             node: register.node(),
         }
     }
+
+    /// Name of the entity the register belongs to: its name without the register.
+    #[doc(hidden)]
+    pub fn entity_name(&self) -> String {
+        entity(self.node).entity_name().to_owned()
+    }
+
+    /// Static description of the register.
+    #[doc(hidden)]
+    pub fn metadata(&self) -> RegisterMetadata {
+        entity(self.node).metadata()
+    }
+
+    /// Restores the reset value of the register and drops its in-flight transactions.
+    #[doc(hidden)]
+    pub fn reset(&self) {
+        entity(self.node).reset();
+    }
 }
 
 /// Where a bundle's region starts and which registers it holds.
@@ -75,6 +96,18 @@ pub trait EntityBundle {
     /// Region and registers of the bundle.
     fn bundle(&self) -> EntityBundleInfo;
 
+    /// Appends the registers of the bundle to `out`, in declaration order.
+    fn registers_into(&self, out: &mut Vec<EntityRef>) {
+        out.extend(self.bundle().registers);
+    }
+
+    /// Static description of every register of the bundle, in declaration order.
+    fn metadata(&self) -> Vec<RegisterMetadata> {
+        let mut registers = Vec::new();
+        self.registers_into(&mut registers);
+        registers.iter().map(|register| register.metadata()).collect()
+    }
+
     /// Restores the reset value of every register of the bundle.
     fn reset(&self) {
         for register in self.bundle().registers {
@@ -91,7 +124,7 @@ pub trait EntityBundle {
 #[derive(Clone)]
 pub(crate) enum WindowTarget {
     /// Whole registers of one bundle, placed relative to its region.
-    Bundle { nodes: Vec<NodePtr>, base: u64 },
+    Bundle { nodes: Vec<NodePtr>, base: u64, name: String },
     /// Elements `[first, first + count)` of one register.
     Slice { node: NodePtr, first: u32, count: u32 },
 }
@@ -295,6 +328,7 @@ impl AddressView {
             .with_target(WindowTarget::Bundle {
                 nodes: bundle.registers.iter().map(|register| register.node).collect(),
                 base: bundle.base,
+                name: bundle.name,
             });
         self.append(child, offset, priority)
     }
@@ -595,7 +629,7 @@ fn same_shape(a: &ViewDescription, b: &ViewDescription) -> bool {
 
 /// Applies an address space to a map. `implicit_root` marks the automatic
 /// root view, which maps every register at its own offset.
-pub(crate) fn compile_layout(core: &mut MapCore, root: &ViewDescription, implicit_root: bool) -> Result<(), Error> {
+pub(crate) fn compile_layout(core: &mut MapCore, root: &ViewDescription, implicit_root: bool, rules: Rules) -> Result<(), Error> {
     core.mutable_layout()?;
     let size = core.size;
     let prefix = core.name_prefix.clone();
@@ -610,7 +644,7 @@ pub(crate) fn compile_layout(core: &mut MapCore, root: &ViewDescription, implici
         groups: HashMap::new(),
     };
     compiler.flatten(&bounded, 0, size, None, &prefix, None, AccessRoute::DIRECT)?;
-    compiler.compile(implicit_root)
+    compiler.compile(implicit_root, rules)
 }
 
 /// Installs the default layout: one root window mapping every register at its
@@ -625,9 +659,13 @@ pub(crate) fn install_default_layout(core: &mut MapCore) -> Result<(), Error> {
     };
     let mut root = ViewDescription::new(name)
         .with_size(size)
-        .with_target(WindowTarget::Bundle { nodes, base: 0 });
+        .with_target(WindowTarget::Bundle {
+            nodes,
+            base: 0,
+            name: core.name_prefix.clone(),
+        });
     root.use_ = Use::Mapping;
-    compile_layout(core, &root, true)
+    compile_layout(core, &root, true, Rules::Dynamic)
 }
 
 impl<'c, 'r> ViewCompiler<'c, 'r> {
@@ -736,7 +774,7 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
         let name = self.flat[id].name.clone();
         let mut spans: Vec<(NodePtr, u32, u32)> = Vec::new();
         let origin = match self.flat[id].window.target.as_ref().expect("a mapping has a target") {
-            WindowTarget::Bundle { nodes, base } => {
+            WindowTarget::Bundle { nodes, base, .. } => {
                 spans.extend(nodes.iter().map(|&node| (node, 0, entity(node).element_count())));
                 *base
             }
@@ -779,7 +817,7 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
 
     /// Resolves the static layout: canonical addresses, identity families,
     /// hook chains, scopes, mounts and reserves.
-    fn compile(mut self, implicit_root: bool) -> Result<(), Error> {
+    fn compile(mut self, implicit_root: bool, rules: Rules) -> Result<(), Error> {
         let fail = |message: String| Error::configuration(message);
         if self.core.formula.is_some()
             || (!implicit_root && self.core.entities().any(|node| node.layout.mapped))
@@ -889,10 +927,26 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
                 base: flat.base,
                 size: flat.window.size,
                 name: flat.name.clone(),
-                instance: flat.instance,
                 parent: flat.parent,
                 reserved: flat.window.use_ == Use::Reserved,
-                mapping: flat.window.use_ == Use::Mapping,
+                priority: flat.window.priority,
+                repeat: flat.window.repeat.as_ref().map(|repeat| (repeat.count, repeat.stride, repeat.index)),
+                target: flat.window.target.as_ref().map(|target| {
+                    let (name, node) = match target {
+                        WindowTarget::Bundle { nodes, name, .. } if !nodes.is_empty() => (name.clone(), nodes[0]),
+                        WindowTarget::Bundle { .. } => ("".to_owned(), ptr::null_mut()),
+                        WindowTarget::Slice { node, .. } => {
+                            let register = entity(*node);
+                            (format!("{}.{}", register.entity_name(), register.name.rsplit('.').next().unwrap_or("")), *node)
+                        }
+                    };
+                    let reset = if node.is_null() {
+                        ResetScope::GLOBAL.kind
+                    } else {
+                        entity(node).reset_scope.kind
+                    };
+                    (name, reset)
+                }),
             })
             .collect();
         let mut effective = vec![AliasAccessPolicy::READ_WRITE; count];
@@ -960,7 +1014,7 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
             }
         }
         let (decoder, warnings) =
-            FormulaDecoder::install(scopes, mounts, bindings, arrays, reserves, identity_base, implicit_root)?;
+            FormulaDecoder::install(scopes, mounts, bindings, arrays, reserves, identity_base, implicit_root, rules)?;
         let ViewCompiler {
             core,
             flat,

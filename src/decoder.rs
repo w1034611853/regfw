@@ -382,7 +382,6 @@ impl EntityLayout {
 }
 
 /// Layout inspection for diagnostics. Nothing here runs on the MMIO path.
-#[allow(dead_code)] // consumed by `diagnostics`/`snapshot` in M1b
 impl EntityLayout {
     /// Every mapped word, as a view-relative byte offset (diagnostics only).
     pub(crate) fn keys(&self) -> Vec<u64> {
@@ -625,9 +624,22 @@ pub(crate) struct FormulaDecoder {
     view_reserves: Box<[u32]>,
 }
 
+/// Which overlaps a layout accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rules {
+    /// A layout installed with `apply_layout`: a higher priority shadows a
+    /// lower one, equal priorities may map the same bytes twice.
+    Dynamic,
+    /// A layout declared next to its registers, as `reg_device!` installs it.
+    /// Registers never shadow one another, and a reserve of any priority is
+    /// accepted.
+    Declared,
+}
+
 impl FormulaDecoder {
     /// Validates the layout and builds the decode tables. Mounts need not be
     /// sorted; equal bases keep their order.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn install(
         scopes: Vec<Scope>,
         mut mounts: Vec<Mount>,
@@ -636,6 +648,7 @@ impl FormulaDecoder {
         mut reserves: Vec<Reserve>,
         identity_base: usize,
         implicit_root: bool,
+        rules: Rules,
     ) -> Result<(Self, Vec<LayoutWarning>), Error> {
         let overflow = || Error::configuration("formula layout: view range overflow");
         for scope in &scopes {
@@ -656,7 +669,7 @@ impl FormulaDecoder {
             view_metas: Vec::new().into(),
             view_reserves: Vec::new().into(),
         };
-        let warnings = decoder.validate()?;
+        let warnings = decoder.validate(rules)?;
         decoder.finish_tables(identity_base, implicit_root)?;
         Ok((decoder, warnings))
     }
@@ -664,8 +677,9 @@ impl FormulaDecoder {
     /// Mounts may overlap only where they expose identical register bytes; a
     /// higher rank hides a lower one and a reserve is terminal. Sweeps the
     /// element intervals once, O(N log N) for N intervals, where the legacy
-    /// validator compared every pair of mounts.
-    fn validate(&self) -> Result<Vec<LayoutWarning>, Error> {
+    /// validator compared every pair of mounts. A declared layout follows the
+    /// stricter [`Rules::Declared`].
+    fn validate(&self, rules: Rules) -> Result<Vec<LayoutWarning>, Error> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Kind {
             Register { mount: u32, binding: u32, linear: u32 },
@@ -703,12 +717,18 @@ impl FormulaDecoder {
                 });
             }
         }
-        spans.sort_unstable_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
+        // Stable: equal starts keep mount order, which decides which side of
+        // a conflict is named first.
+        spans.sort_by_key(|span| (span.start, std::cmp::Reverse(span.end)));
 
         let mut warnings = Vec::new();
         // Pairs already reported: `(low mount, high mount)` and `(node, reserve scope)`.
         let (mut reported, mut reported_reserves) = (Vec::<(u32, u32)>::new(), Vec::<(u32, u32)>::new());
         let (mut registers, mut reserves): (Vec<(usize, u32, u32, u32)>, Vec<(usize, u32)>) = (Vec::new(), Vec::new());
+        // Overlapping mount pairs of a declared layout: `(low, high)`, the
+        // first byte they map differently and whether their priorities tie.
+        let mut overlaps: Vec<(u32, u32, Option<u64>, bool)> = Vec::new();
+        let mut overlap_of: HashMap<(u32, u32), usize> = HashMap::new();
         let mut active: Vec<usize> = Vec::new();
         let mut next = 0;
         while next < spans.len() || !active.is_empty() {
@@ -738,6 +758,46 @@ impl FormulaDecoder {
             }
             let rank = |a: usize, b: usize| self.compare(spans[a].scope, spans[b].scope);
             let name_of = |k: usize| &self.scopes[spans[k].scope as usize].name;
+            if rules == Rules::Declared {
+                // Every pair of mounts that share a byte, in mount order.
+                // A reserve only warns, whatever its priority.
+                for (position, first) in registers.iter().copied().enumerate() {
+                    for second in registers[position + 1..].iter().copied() {
+                        if first.1 == second.1 {
+                            continue;
+                        }
+                        let (a, b) = if first.1 <= second.1 { (first, second) } else { (second, first) };
+                        let index = *overlap_of.entry((a.1, b.1)).or_insert_with(|| {
+                            overlaps.push((a.1, b.1, None, false));
+                            overlaps.len() - 1
+                        });
+                        let different = a.2 != b.2 || a.3 != b.3 || spans[a.0].start != spans[b.0].start;
+                        if different && overlaps[index].2.is_none() {
+                            overlaps[index].2 = Some(point);
+                        }
+                        overlaps[index].3 |= rank(a.0, b.0) == Ordering::Equal;
+                    }
+                }
+                for &(reserve, reserve_scope) in &reserves {
+                    for &(register, _, binding, _) in &registers {
+                        if rank(reserve, register) != Ordering::Greater {
+                            continue;
+                        }
+                        let node = entity(self.bindings[binding as usize].node);
+                        let key = (node.id, reserve_scope);
+                        if reported_reserves.contains(&key) {
+                            continue;
+                        }
+                        reported_reserves.push(key);
+                        warnings.push(LayoutWarning {
+                            code: "REGFW_ENTITY_SHADOWED",
+                            subject: node.name.clone(),
+                            message: "register bytes are shadowed by a reserved view".to_owned(),
+                        });
+                    }
+                }
+                continue;
+            }
             let top_reserve = reserves.iter().map(|&(k, _)| k).max_by(|&a, &b| rank(a, b));
             let top_register = registers.iter().map(|&(k, ..)| k).max_by(|&a, &b| rank(a, b));
             // A reserve is terminal: equal rank is a conflict, whatever else
@@ -816,6 +876,25 @@ impl FormulaDecoder {
                             high.priority
                         ),
                     });
+                }
+            }
+        }
+        if rules == Rules::Declared {
+            overlaps.sort_unstable();
+            for (a, b, different, same_priority) in overlaps {
+                let (first, second) = (
+                    &self.scopes[self.mounts[a as usize].scope as usize].name,
+                    &self.scopes[self.mounts[b as usize].scope as usize].name,
+                );
+                if let Some(point) = different {
+                    return Err(Error::configuration(format!(
+                        "static register address conflict:\n  {first} {point}\n  {second} maps different registers to the same bytes"
+                    )));
+                }
+                if same_priority {
+                    return Err(Error::configuration(format!(
+                        "same-priority static register address conflict:\n  {first}\n  {second}"
+                    )));
                 }
             }
         }
@@ -1375,7 +1454,6 @@ impl FormulaDecoder {
 }
 
 /// Layout inspection for diagnostics. Nothing here runs on the MMIO path.
-#[allow(dead_code)] // consumed by `diagnostics`/`snapshot` in M1b
 impl FormulaDecoder {
     /// Every mapped word in ascending address order with its winning context.
     pub(crate) fn words(&self) -> impl Iterator<Item = (u64, PreparedHit<'_>)> + '_ {
@@ -1386,14 +1464,6 @@ impl FormulaDecoder {
         addresses.sort_unstable();
         addresses.dedup();
         addresses.into_iter().filter_map(move |address| self.find(address).map(|hit| (address, hit)))
-    }
-
-    pub(crate) fn mounts(&self) -> &[Mount] {
-        &self.mounts
-    }
-
-    pub(crate) fn reserves(&self) -> &[Reserve] {
-        &self.reserves
     }
 
 }

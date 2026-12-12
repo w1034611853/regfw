@@ -20,8 +20,11 @@ mod access_info;
 mod behavior;
 mod callback;
 mod decoder;
+pub mod dsl;
+mod diagnostics;
 mod entity;
 mod map_core;
+mod snapshot;
 mod types;
 mod view;
 mod wide_access;
@@ -31,6 +34,10 @@ pub mod bitfield;
 pub use access_info::{RegAccessFieldSet, RegAccessInfo, StoredField, TypedRegAccessInfo};
 pub use behavior::{rule, Access, AccessRule, RegInit};
 pub use bitfield::width_types::*;
+pub use diagnostics::{
+    RegDump, RegDumpEntry, RegDumpField, RegDumpFieldDesc, RegDumpFieldTable, RegDumpFieldValue, RegDumpFields,
+};
+pub use dsl::{at, entity, EntitySpec, RegScope};
 pub use entity::{RegDesc, RegView};
 pub use map_core::{map_index, space, AccessGroup, DerivationBuilder, RegisterBank, RegisterMap, RegisterSpaceSpec};
 pub use types::*;
@@ -92,7 +99,7 @@ macro_rules! reg_pre_access_keys {
 pub mod prelude {
     pub use crate::bitfield::width_types::*;
     pub use crate::{
-        easy_regs, reg_access_fields, reg_pre_access_keys, register_error, Access, RegData, RegDesc, RegView,
-        RegisterMap, RegisterValue,
+        at, easy_regs, entity, reg_access_fields, reg_device, reg_entity, reg_pre_access_keys, register_error, Access,
+        RegData, RegDesc, RegView, RegisterMap, RegisterValue,
     };
 }
