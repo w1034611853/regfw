@@ -1139,6 +1139,10 @@ impl MapCore {
         if group.members.is_empty() {
             return Err(invalid("has no member"));
         }
+        // A member listed twice would run every derivation of the group twice.
+        if group.members.iter().enumerate().any(|(index, node)| group.members[..index].contains(node)) {
+            return Err(invalid("lists a member twice"));
+        }
         let mut fields = std::collections::HashSet::new();
         if !group.coordinates.iter().all(|coordinate| fields.insert(coordinate.key.id)) {
             return Err(invalid("has duplicate coordinate names"));
@@ -1184,6 +1188,9 @@ impl MapCore {
                     return Err(invalid("coordinate dimension outside rank"));
                 }
             }
+            if register.derivations.iter().any(|derivation| &*derivation.name == name) {
+                return Err(invalid("is already installed on a member"));
+            }
         }
         for node in members {
             let id = entity(node).id;
@@ -1198,6 +1205,7 @@ impl MapCore {
                         source_name: coordinate.key.name,
                         output_name: derivation.output.name,
                         dimension: coordinate.dimension,
+                        source_mask: low_mask(u32::from(coordinate.key.bits)),
                     },
                     extent: register.dims[dimension],
                     coefficient: register.multipliers[dimension],
@@ -1216,9 +1224,20 @@ impl MapCore {
 
 /// One derivation of the element index of an access group. Build it with
 /// [`map_index`].
+///
+/// The builder is invariant in `Ctx`: a derivation is tied to the device
+/// context its callbacks were written for.
+///
+/// ```compile_fail
+/// type Static = fn(&'static str);
+/// type Any = fn(&str);
+/// fn coerce(d: DerivationBuilder<Static>) -> DerivationBuilder<Any> {
+///     d
+/// }
+/// ```
 pub struct DerivationBuilder<Ctx: 'static> {
     decl: DerivationDecl,
-    marker: PhantomData<fn(Ctx)>,
+    marker: PhantomData<fn(Ctx) -> Ctx>,
 }
 
 /// Derives the element index into the access field `output`.
@@ -1298,21 +1317,38 @@ impl<Ctx: 'static> DerivationBuilder<Ctx> {
 
 /// A named set of index derivations that its member registers run before an
 /// access. Members share one type-erased plan.
+///
+/// The group borrows the map, not its core, for as long as it is built: the
+/// registers may be used in between, and each use looks the map up through
+/// its weak handle. The core is borrowed exclusively only while `install`
+/// runs, when no register is used.
+///
+/// The group is invariant in `Ctx`: its callbacks are written for one device
+/// context, and a covariant group would let a derivation reach the map of another.
+///
+/// ```compile_fail
+/// type Static = fn(&'static str);
+/// type Any = fn(&str);
+/// fn coerce<'a>(g: AccessGroup<'a, Static>) -> AccessGroup<'a, Any> {
+///     g
+/// }
+/// ```
 pub struct AccessGroup<'a, Ctx: 'static> {
-    core: &'a mut MapCore,
+    map: &'a mut RegisterMap<Ctx>,
     name: String,
     members: Vec<EntityRef>,
     coordinates: Vec<Coordinate>,
     derivations: Vec<DerivationDecl>,
-    marker: PhantomData<fn(Ctx)>,
+    marker: PhantomData<fn(Ctx) -> Ctx>,
 }
 
 impl<Ctx: 'static> RegisterMap<Ctx> {
-    /// Starts an access group named `name`.
+    /// Starts an access group named `name`. A name a member already runs
+    /// makes `install` fail.
     pub fn access_group(&mut self, name: &str) -> Result<AccessGroup<'_, Ctx>, Error> {
         self.core.mutable_bindings()?;
         Ok(AccessGroup {
-            core: self.core_mut(),
+            map: self,
             name: name.to_owned(),
             members: Vec::new(),
             coordinates: Vec::new(),
@@ -1359,13 +1395,14 @@ impl<Ctx: 'static> AccessGroup<'_, Ctx> {
     /// Installs the group on its members.
     pub fn install(self) -> Result<(), Error> {
         let Self {
-            core,
+            map,
             name,
             members,
             coordinates,
             derivations,
             ..
         } = self;
+        let core = map.core_mut();
         let first = coordinates.first().map(|coordinate| coordinate.key);
         let invalid = |what: &str| Error::configuration(format!("access group {name}: {what}"));
         let name = name.as_str();

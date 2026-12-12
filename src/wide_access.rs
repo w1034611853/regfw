@@ -8,32 +8,42 @@
 use std::mem::MaybeUninit;
 
 use crate::access::Resolution;
-use crate::access_info::RegAccessInfo;
 use crate::behavior::{
     Access, apply_wide_mixed_read, apply_wide_mixed_write, apply_wide_read, apply_wide_rules_read,
     apply_wide_rules_write,
 };
 use crate::callback::CtxPtr;
-use crate::entity::EntityState;
+use crate::entity::{EntityState, TransactionState};
 use crate::map_core::{MapCore, LOG_ERROR, LOG_WARN};
 use crate::types::*;
 
-/// Detaches the borrowed wide values when an access leaves, by return or by
-/// unwind, so the resolution never keeps a pointer into a dead frame.
-struct ClearWideValues(*mut ());
-
-impl Drop for ClearWideValues {
-    fn drop(&mut self) {
-        // SAFETY: the info outlives this guard and is no longer used during unwinding.
-        unsafe { (*(self.0.cast::<RegAccessInfo<'_>>())).detach_wide() };
-    }
+/// Points the access at `values`, storage owned by the calling access.
+///
+/// Nothing detaches them again: the pointer is read only while the access
+/// runs, and the resolution dies with the access that owns the storage. A
+/// drop guard that reached the resolution through a saved pointer would use
+/// it after the map had borrowed the resolution exclusively.
+fn attach_values(r: &mut Resolution<'_>, values: &mut MaybeUninit<WideAccessValues>) {
+    r.info.attach_wide(values);
 }
 
-/// Points the access at `values`, storage owned by the calling access, and
-/// returns the guard that undoes it.
-fn attach_values(r: &mut Resolution<'_>, values: &mut MaybeUninit<WideAccessValues>) -> ClearWideValues {
-    r.info.attach_wide(values);
-    ClearWideValues((&mut r.info as *mut RegAccessInfo<'_>).cast())
+/// Ends a commit beat that unwound while its custom behavior ran: the beat
+/// was staged before the behavior was asked, so its staging is taken back and
+/// the element is what it was before the beat.
+struct UndoCommit<'a> {
+    node: &'a EntityState,
+    linear: u32,
+    storage: WideRegData,
+    staged: TransactionState,
+}
+
+impl Drop for UndoCommit<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            write_storage(self.node, self.linear, &self.storage);
+            self.node.update_transaction(self.linear, |state| *state = self.staged.clone());
+        }
+    }
 }
 
 #[inline(always)]
@@ -332,7 +342,7 @@ fn read_value_path(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, mask: &W
 
 pub(crate) fn read_wide(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>) -> RegMmioReadResult {
     let mut local = MaybeUninit::uninit();
-    let _guard = attach_values(r, &mut local);
+    attach_values(r, &mut local);
     let invalid = crate::access::invalid_read(r.info.size);
     match prepare_access(core, ctx, r) {
         Ok(()) => {}
@@ -349,12 +359,12 @@ pub(crate) fn read_wide(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>) -> 
 
 pub(crate) fn write_wide(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, _request: RegData) -> RegMmioWriteResult {
     let mut local = MaybeUninit::uninit();
-    let _guard = attach_values(r, &mut local);
+    attach_values(r, &mut local);
     let whole = whole_values(core, r);
     if let Err(result) = prepare_write(core, ctx, r, whole) {
         return RegMmioWriteResult { result };
     }
-    commit_write(core, ctx, r, "", false, whole)
+    commit_write(core, ctx, r, "", false, whole, None)
 }
 
 /// Stores the write of a built-in register limb by limb: the staged beats
@@ -404,6 +414,7 @@ fn commit_write(
     action: &str,
     clear_pending: bool,
     whole: bool,
+    undo: Option<(WideRegData, TransactionState)>,
 ) -> RegMmioWriteResult {
     let node = r.node;
     if node.is_builtin() {
@@ -430,7 +441,17 @@ fn commit_write(
     let mut data = bus_data;
     data.and(&bus_mask, words);
     input.or(&data, words);
-    let result = wide_write_value(node, ctx, &old, &input, &mask, words);
+    let result = {
+        // The custom behavior is user code: it runs between the staging of the
+        // beat and its storage, so a panic takes the staging back.
+        let _undo = undo.map(|(storage, staged)| UndoCommit {
+            node,
+            linear: r.linear,
+            storage,
+            staged,
+        });
+        wide_write_value(node, ctx, &old, &input, &mask, words)
+    };
     let mut after = WideRegData::ZERO;
     merge(&mut after, &old, &result, &mask, words);
     after.and(&WideRegData::mask(node.value_bits), words);
@@ -443,7 +464,7 @@ fn commit_write(
 }
 
 #[inline(always)]
-fn native_beat(offset: u32, size: u32, bytes: u32) -> bool {
+pub(crate) fn native_beat(offset: u32, size: u32, bytes: u32) -> bool {
     if offset % 8 != 0 || offset >= bytes {
         return false;
     }
@@ -453,7 +474,7 @@ fn native_beat(offset: u32, size: u32, bytes: u32) -> bool {
 
 pub(crate) fn write_transaction(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, _request: RegData) -> RegMmioWriteResult {
     let mut local = MaybeUninit::uninit();
-    let _guard = attach_values(r, &mut local);
+    attach_values(r, &mut local);
     let node = r.node;
     let (offset, size, bytes) = (
         u32::from(r.info.internal_byte_offset),
@@ -476,6 +497,13 @@ pub(crate) fn write_transaction(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<
     };
     let beat = Beat::new(offset, size, r.info.raw_data);
     let lanes = beat.limbs();
+    // What a custom behavior that unwinds gives back (see `commit_write`).
+    let undo = commit
+        && (node.custom().is_some() || node.wide().is_some_and(|wide| wide.custom.is_some()));
+    let undo = undo.then(|| {
+        let storage = read_storage(node, r.linear);
+        node.update_transaction(r.linear, |state| (storage, state.clone()))
+    });
     node.update_transaction(r.linear, |state| state.stage(beat.limb, &beat.mask[..lanes], &beat.data[..lanes]));
     if !commit {
         core.access_log(r, r.info.raw_data, "stage-write");
@@ -491,12 +519,12 @@ pub(crate) fn write_transaction(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<
             r.info.bus_mask = state.write_mask.low_u64();
         });
     }
-    commit_write(core, ctx, r, "commit-write", true, whole)
+    commit_write(core, ctx, r, "commit-write", true, whole, undo)
 }
 
 pub(crate) fn read_transaction(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>) -> RegMmioReadResult {
     let mut local = MaybeUninit::uninit();
-    let _guard = attach_values(r, &mut local);
+    attach_values(r, &mut local);
     let node = r.node;
     let (invalid, mode) = (crate::access::invalid_read(r.info.size), node.transaction_policy.read);
     let (offset, size, bytes) = (

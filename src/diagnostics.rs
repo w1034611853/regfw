@@ -812,6 +812,15 @@ fn explain_rest(
             ReadMode::Independent => {}
         }
     }
+    // A register of native beats only refuses this access unless it is one.
+    let native = if kind == RegTransactionKind::Read {
+        node.transaction_policy.read == ReadMode::NativeOnly
+    } else {
+        node.transaction_policy.write == WriteMode::NativeOnly
+    };
+    if native && !crate::wide_access::native_beat(offset, u32::from(size), node.value_bytes) {
+        return Err("register accepts native aligned beats only".to_owned());
+    }
     let element = if remapped && allowed && !read_only {
         "? (index resolver result required)".to_owned()
     } else {

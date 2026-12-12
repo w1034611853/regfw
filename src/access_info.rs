@@ -171,7 +171,8 @@ impl Clone for WideValues {
 impl WideValues {
     fn get(&self) -> &WideAccessValues {
         match self {
-            // SAFETY: borrowed values live in their access frame and are detached on unwind.
+            // SAFETY: borrowed values live in the access frame that attached
+            // them, which outlives every use of the info.
             Self::Borrowed(pointer) => unsafe { pointer.as_ref() },
             Self::Owned(values) => values,
         }
@@ -289,11 +290,6 @@ impl<'a> RegAccessInfo<'a> {
             }
             WideValues::Owned(values) => **values = new,
         }
-    }
-
-    /// Drops a borrowed wide-values pointer; the owner of the storage is going away.
-    pub(crate) fn detach_wide(&mut self) {
-        self.wide_values = None;
     }
 
     #[inline(always)]
@@ -441,6 +437,9 @@ pub(crate) struct MappedIndexSite {
     pub source_name: &'static str,
     pub output_name: &'static str,
     pub dimension: u8,
+    /// Bits of the source field. A field narrower than `u32` truncates the
+    /// coordinate before the resolver sees it, as the general plan does.
+    pub source_mask: RegData,
 }
 
 /// Frame of an access through a view with identity remap, an index mapping or hooks.

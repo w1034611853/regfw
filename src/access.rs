@@ -239,7 +239,10 @@ impl MapCore {
     #[inline(always)]
     fn fast<const WRITE: bool>(&self, ctx: CtxPtr, address: u64, value: RegData, size: u8) -> Fast {
         let value = value & low_mask(u32::from(size) * 8);
-        if address & u64::from(size - 1) != 0 {
+        // Size 0 wraps to a mask of 255, which turns away every address but a
+        // 256-aligned one; that one falls through to the generic path, where
+        // a size no register holds ends as `Unsupported`.
+        if address & u64::from(size.wrapping_sub(1)) != 0 {
             return Fast::Slow(AliasEntry::hole(address));
         }
         let Some(decoder) = &self.formula else {
@@ -503,9 +506,6 @@ impl MapCore {
         let requested = bound.linear + target.access.linear;
         let plan = node.single_index.as_ref();
         let allowed = if WRITE { policy.allow_write } else { policy.allow_read };
-        if WRITE && allowed && node.builtin == Access::Ro {
-            return Fast::Done(0, RegMemTxResult::Ignored);
-        }
         let hooks = self.pre_access.is_some() || bound.pre_access.is_some();
         let unobserved = !hooks && !node.observed::<WRITE>();
         let quiet = self.access_log_level(node) == LOG_OFF;
@@ -514,20 +514,27 @@ impl MapCore {
             let result = plain_scalar::<WRITE>(node, value, requested);
             return Fast::Done(if WRITE { 0 } else { result.0 }, result.1);
         }
-        let logical = plan.map_or(0, |plan| node.coordinate(requested, plan.site.dimension));
+        let coordinate = plan.map_or(0, |plan| node.coordinate(requested, plan.site.dimension));
+        // A field narrower than `u32` truncates the coordinate before the resolver sees it.
+        // The mask is picked on its own so that the value needs no look into the plan.
+        let source_mask = plan.map(|plan| plan.site.source_mask).unwrap_or(RegData::MAX);
+        let logical = plan.map_or(0, |_| RegData::from(coordinate) & source_mask);
+        // A built-in read-only register ignores writes before its hooks run and
+        // before any index mapping, as on the generic path.
+        let ignored_ro = WRITE && allowed && node.builtin == Access::Ro;
         let mut mapped = MappedAccessFrame {
             source_address,
             target_address,
             view_name: &bound.view_name,
-            mapping: plan.filter(|_| allowed).map(|plan| &plan.site),
+            mapping: plan.filter(|_| allowed && !ignored_ro).map(|plan| &plan.site),
             identity,
             request_linear: requested,
-            mapped: RegData::from(logical),
-            logical: RegData::from(logical),
+            mapped: logical,
+            logical,
             linear: requested,
             has_mapped: false,
             index_valid: false,
-            group: plan.filter(|_| allowed).map_or("", |_| &node.derivations[0].name),
+            group: plan.filter(|_| allowed && !ignored_ro).map_or("", |_| &node.derivations[0].name),
             route,
             policy,
             instance: instance.or(bound.instance),
@@ -562,6 +569,10 @@ impl MapCore {
             }
             return Fast::Done(if WRITE { 0 } else { invalid }, denied(if WRITE { policy.denied_write } else { policy.denied_read }));
         }
+        if ignored_ro {
+            frame.mapped = Some(&mapped);
+            return self.ignored_read_only(node, &mut frame);
+        }
         let mut linear = requested;
         if let Some(plan) = plan {
             // Failure paths report the access as requested, before any index mapping.
@@ -594,8 +605,9 @@ impl MapCore {
                     return self.mapped_failure::<WRITE>(node, &mapped_frame, size, Some(Failure::new(ErrorKind::Access, "mapped element out of range")));
                 }
                 mapped.index_valid = true;
-                if index != mapped.logical {
-                    linear = requested - logical * plan.coefficient + index as u32 * plan.coefficient;
+                // The element moves away from the coordinate, whatever the resolver saw.
+                if index != RegData::from(coordinate) {
+                    linear = requested - coordinate * plan.coefficient + index as u32 * plan.coefficient;
                 }
             }
             if unobserved && quiet {
@@ -606,9 +618,9 @@ impl MapCore {
         }
         frame.mapped = Some(&mapped);
         if hooks {
-            if plan.is_some() && mapped.mapped != mapped.logical {
+            if linear != requested {
                 frame.before = node.read_scalar(linear);
-            frame.after = frame.before;
+                frame.after = frame.before;
             }
             if !self.pre_frame(ctx, node, bound.pre_access, &frame) {
                 return Fast::Done(
@@ -625,6 +637,19 @@ impl MapCore {
         frame.after = frame.before;
         let (returned, result) = self.execute_scalar::<WRITE>(ctx, node, linear, &mut frame, value);
         Fast::Done(if WRITE { 0 } else { returned }, result)
+    }
+
+    /// Ends a write to a built-in read-only register: logged as the generic
+    /// path logs it, though the hooks of the register never run.
+    #[cold]
+    #[inline(never)]
+    fn ignored_read_only(&self, node: &EntityState, frame: &mut ScalarAccessFrame<'_>) -> Fast {
+        let level = self.access_log_level(node);
+        if level != LOG_OFF {
+            let name = node.display_element_name(frame.linear);
+            frame.with_info(|info| self.emit(level, "Write", &name, Some(info), frame.after, "ignored-read-only", ""));
+        }
+        Fast::Done(0, RegMemTxResult::Ignored)
     }
 
     /// Ends the mapped path with a failure.
@@ -816,10 +841,11 @@ impl MapCore {
         if let Some(plan) = &node.single_index {
             let info = &mut r.info;
             info.access_group = &node.derivations[0].name;
-            let original = RegData::from(node.coordinate(r.linear, plan.site.dimension));
+            let coordinate = node.coordinate(r.linear, plan.site.dimension);
+            let logical = RegData::from(coordinate) & plan.site.source_mask;
             info.index_fields
-                .insert(plan.site.source, plan.site.source_name, original, Some(plan.site.dimension))?;
-            let value = self.resolve_index_slot(plan.resolver, ctx, info, original)?;
+                .insert(plan.site.source, plan.site.source_name, logical, Some(plan.site.dimension))?;
+            let value = self.resolve_index_slot(plan.resolver, ctx, info, logical)?;
             info.mapped_fields.insert(
                 plan.site.output,
                 plan.site.output_name,
@@ -830,8 +856,9 @@ impl MapCore {
                 if value >= RegData::from(plan.extent) {
                     return Err(Failure::new(ErrorKind::Access, "mapped element out of range"));
                 }
-                if value != original {
-                    let linear = r.linear - original as u32 * plan.coefficient + value as u32 * plan.coefficient;
+                // The element moves away from the coordinate, whatever the resolver saw.
+                if value != RegData::from(coordinate) {
+                    let linear = r.linear - coordinate * plan.coefficient + value as u32 * plan.coefficient;
                     r.linear = linear;
                     info.index.linear_value = linear;
                     info.index.values[usize::from(plan.site.dimension)] = value as u32;

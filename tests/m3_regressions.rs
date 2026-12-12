@@ -469,3 +469,528 @@ fn wide_beats_that_cross_a_limb_land_in_both_limbs() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// M3c: handles under the core's exclusive borrow, and fast-path parity
+// ---------------------------------------------------------------------------
+
+#[test]
+fn entities_resolve_without_upgrading_handles_under_the_core_borrow() {
+    // `finish` installs the default layout while it holds the core's only
+    // exclusive borrow; the layout resolves what it maps from weak handles.
+    let mut map = RegisterMap::<()>::new(64, "D").unwrap();
+    let register = map.create_reg::<u32, 0>(RegDesc::new("A", 4, 32).reset(9), None).unwrap();
+    map.finish().unwrap();
+    assert_eq!((map.read(4), register.read()), (9, 9));
+
+    // A view that names a register of another map is refused and changes nothing.
+    let mut other = RegisterMap::<()>::new(64, "OTHER").unwrap();
+    let foreign = other.create_reg::<u32, 0>(RegDesc::new("F", 0, 32), None).unwrap();
+    let mut map = RegisterMap::<()>::new(64, "D").unwrap();
+    map.create_reg::<u32, 0>(RegDesc::new("A", 0, 32), None).unwrap();
+    let layout = address_space("ROOT").map(&view("V", 4).map_register(&foreign, 0, 0), 0, 0);
+    assert!(map.apply_layout(&layout).unwrap_err().message.contains("cross-map entity"));
+    map.finish().unwrap();
+    assert!(map.write(0, 1).success());
+}
+
+#[test]
+fn entity_pointers_stay_valid_across_the_exclusive_updates_of_finish() {
+    // The layout holds entity pointers taken before `finish`; `finish` then
+    // updates every entity exclusively, and every route uses the pointers after.
+    for hooked in [false, true] {
+        let mut map = RegisterMap::<u32>::new(64, "D").unwrap();
+        let register = map.create_reg::<u32, 0>(RegDesc::new("A", 0, 32), None).unwrap();
+        if hooked {
+            let layout = address_space("ROOT").map(&view("V", 4).map_register(&register, 0, 0), 0, 0);
+            map.apply_layout(&layout).unwrap();
+            map.set_pre_access(|calls, _| *calls += 1).unwrap();
+        }
+        map.finish().unwrap();
+        let mut calls = 0;
+        assert!(map.mmio_write(&mut calls, 0, 7).success());
+        assert_eq!((map.mmio_read(&mut calls, 0), calls), (7, u32::from(hooked) * 2));
+        assert!(map.explain_address(0).contains("DESTINATION D.A element=0"), "{}", map.explain_address(0));
+    }
+}
+
+#[test]
+fn wide_access_whose_callback_unwinds_leaves_the_map_usable() {
+    let mut map = RegisterMap::<()>::new(64, "DEV").unwrap();
+    let register = map.create_reg::<WideValue<128>, 0>(
+        RegDesc::new("X", 0, 128).reset_words(&[3, 5]).transaction(TransactionPolicy::LOW_TO_HIGH),
+        None,
+    ).unwrap();
+    let fail = Rc::new(Cell::new(false));
+    let flag = fail.clone();
+    register.on_read(move |_, value: WideValue<128>, _| {
+        assert!(!flag.get(), "on_read");
+        Some(value)
+    });
+    map.finish().unwrap();
+    assert_eq!((map.read(0), map.read(8), map.read(12)), (3, 5, 0));
+    let before = map.dump_state_compact().unwrap();
+    // The callback runs on the beat that starts the snapshot.
+    fail.set(true);
+    assert!(catch_unwind(AssertUnwindSafe(|| map.read(0))).is_err());
+    assert_eq!(map.dump_state_compact().unwrap(), before);
+    fail.set(false);
+    assert_eq!((map.read(0), map.read(8)), (3, 5));
+}
+
+#[test]
+fn access_group_builder_lets_registers_run_between_steps() {
+    // The group borrows the map between its steps and the core only while it
+    // installs: a register used in between looks the map up through its handle.
+    let mut map = RegisterMap::<()>::new(64, "D").unwrap();
+    let register = map.create_reg::<u32, 0>(RegDesc::new("A", 0, 32), None).unwrap();
+    let group = map.access_group("pending").unwrap();
+    register.write(1);
+    let group = group.member(&register);
+    register.write(2);
+    group.install().unwrap();
+    map.finish().unwrap();
+    assert_eq!((register.read(), map.read(0)), (2, 2));
+
+    // A group that is never installed leaves the map as it was.
+    let mut map = RegisterMap::<()>::new(64, "D").unwrap();
+    let register = map.create_reg::<u32, 0>(RegDesc::new("A", 0, 32), None).unwrap();
+    drop(map.access_group("pending").unwrap().member(&register));
+    register.write(3);
+    map.finish().unwrap();
+    assert_eq!(map.read(0), 3);
+}
+
+#[test]
+fn sizes_no_register_holds_are_unsupported_before_and_after_finish() {
+    // Every size there is, at aligned and odd addresses, inside and outside the
+    // map. A map that is not finished takes the generic path only: it is the
+    // reference for what the finished routes answer.
+    const ADDRESSES: [u64; 13] = [0, 1, 2, 3, 4, 255, 256, 257, 1020, 1023, 1024, 4096, 1 << 32];
+    let mut map = RegisterMap::<()>::new(1024, "D").unwrap();
+    let register = map.create_reg::<u32, 1>(RegDesc::new("A", 0, 32).array(&[256], &[4]), None).unwrap();
+    map.apply_layout(&address_space("D").map(&view("A", 1024).map_register(&register, 0, 0), 0, 0)).unwrap();
+    let outcomes = |map: &RegisterMap<()>| {
+        let access = |address: u64, size: u8| {
+            let write = map.write_sized(address, u64::MAX, size).result;
+            let read = map.try_read_sized(address, size);
+            let resolved = map.resolve_address(address, size).map_err(|error| error.kind);
+            (write, read.result, read.value == 0, resolved)
+        };
+        ADDRESSES.iter().flat_map(|&address| (0..=255u8).map(move |size| (address, size, access(address, size)))).collect::<Vec<_>>()
+    };
+    let reference = outcomes(&map);
+    map.finish().unwrap();
+    let finished = outcomes(&map);
+    let unsupported = RegMemTxResult::Unsupported;
+    for ((address, size, before), (_, _, after)) in reference.iter().zip(&finished) {
+        assert_eq!(before, after, "{address} x{size}");
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            assert_eq!(*after, (unsupported, unsupported, true, Err(ErrorKind::Unsupported)), "{address} x{size}");
+        }
+    }
+    // Whole bytes of `u64::MAX` are all a size of its own wrote; no other
+    // size left a mark.
+    for element in 0..256 {
+        let value = register.at(element).read();
+        assert!((0..4).all(|byte| matches!(value >> (byte * 8) & 0xff, 0 | 0xff)), "element {element}: {value:#x}");
+    }
+}
+
+#[test]
+fn eight_byte_access_needs_both_words_of_one_unshadowed_element() {
+    const VALUE: u64 = 0x1234_5678_9abc_def0;
+    // A 64-bit register that starts 4 mod 8: the 8-aligned address inside it
+    // is its high word, and an 8-byte access there would leave the register.
+    for base in [0, 4] {
+        let build = |finish| {
+            let mut map = RegisterMap::<()>::new(64, "D").unwrap();
+            let register = map.create_reg::<u64, 0>(RegDesc::new("A", base, 64), None).unwrap();
+            let layout = address_space("D").map(&view("A", 8).map_register(&register, 0, 0), base, 0);
+            map.apply_layout(&layout).unwrap();
+            if finish {
+                map.finish().unwrap();
+            }
+            (map, register)
+        };
+        let (fast, register) = build(true);
+        let (generic, _) = build(false);
+        let offset = if base == 0 { 0 } else { 8 };
+        assert_eq!(fast.write_sized(offset, VALUE, 8), generic.write_sized(offset, VALUE, 8));
+        assert_eq!(fast.try_read_sized(offset, 8), generic.try_read_sized(offset, 8));
+        assert_eq!(fast.write_sized(offset, VALUE, 8).result, if base == 0 { RegMemTxResult::Ok } else { RegMemTxResult::Unsupported });
+        assert_eq!(register.raw(), if base == 0 { VALUE } else { 0 });
+    }
+
+    // A reserve of a higher priority hides the high word of the register.
+    for hook in [false, true] {
+        let build = |finish| {
+            let mut map = RegisterMap::<u32>::new(64, "D").unwrap();
+            let register = map.create_reg::<u64, 0>(RegDesc::new("A", 0, 64), None).unwrap();
+            if hook {
+                map.set_pre_access(|calls, _| *calls += 1).unwrap();
+            }
+            let root = address_space("R")
+                .map(&view("V", 8).map_register(&register, 0, 0), 0, 0)
+                .map(&view("BLOCK", 4).reserve(0, 4, 0), 4, 10);
+            map.apply_layout(&root).unwrap();
+            if finish {
+                map.finish().unwrap();
+            }
+            map
+        };
+        let (fast, generic) = (build(true), build(false));
+        assert_eq!(fast.try_mmio_read_sized(&mut 0, 4, 4).result, RegMemTxResult::DecodeError);
+        let pair = RegMmioReadResult { value: INVALID_READ_VALUE, result: RegMemTxResult::Unsupported };
+        let mut calls = 0;
+        assert_eq!(fast.try_mmio_read_sized(&mut calls, 0, 8), pair);
+        assert_eq!(generic.try_mmio_read_sized(&mut 0, 0, 8), pair);
+        assert_eq!(fast.mmio_write_sized(&mut calls, 0, 99, 8).result, RegMemTxResult::Unsupported);
+        assert_eq!(calls, 0, "a refused access runs no hook");
+    }
+
+    // A register of a higher priority over the high word cuts the access short as well.
+    let mut map = RegisterMap::<()>::new(64, "D").unwrap();
+    let wide = map.create_reg::<u64, 0>(RegDesc::new("W", 0, 64), None).unwrap();
+    let over = map.create_reg::<u32, 0>(RegDesc::new("O", 0, 32), None).unwrap();
+    let root = address_space("R")
+        .map(&view("V", 8).map_register(&wide, 0, 0), 0, 0)
+        .map(&view("H", 4).map_register(&over, 0, 0), 4, 10);
+    map.apply_layout(&root).unwrap();
+    map.finish().unwrap();
+    assert_eq!(map.write_sized(0, u64::MAX, 8).result, RegMemTxResult::Unsupported);
+    assert_eq!((wide.raw(), over.read()), (0, 0));
+    assert!(map.write_sized(0, 5, 4).success());
+    assert!(map.write_sized(4, 6, 4).success());
+    assert_eq!((wide.raw(), over.read()), (5, 6));
+}
+
+#[test]
+fn redirected_access_keeps_the_width_policy_of_its_target() {
+    // A 4-byte access whose other bank holds an 8-bit register that admits
+    // one byte only is refused, before and after finish alike (C++ prints 4).
+    let build = |finish| {
+        let mut map = RegisterMap::<Vec<u32>>::new(128, "D").unwrap();
+        let a = map.create_reg::<u32, 0>(RegDesc::new("A", 0, 32), None).unwrap();
+        let b = map.create_reg::<u8, 0>(RegDesc::new("B", 0, 8).access_widths(RegisterAccessWidthPolicy::U8_ONLY), None).unwrap();
+        let root = address_space("ROOT").map_repeat("r", 0, repeat(2).stride(64), |i| {
+            let v = view("V", 16).identity(9, IdentityRemapMode::RedirectBank);
+            if i == 0 { v.map_register(&a, 0, 0) } else { v.map_register(&b, 0, 0) }
+        }, 0);
+        map.apply_layout(&root).unwrap();
+        map.set_identity_resolver(|ids, request| {
+            ids.push(request.request_id);
+            Ok(request.request_id ^ 1)
+        }).unwrap();
+        if finish {
+            map.finish().unwrap();
+        }
+        (map, a, b)
+    };
+    let refused = RegMmioReadResult { value: INVALID_READ_VALUE & 0xffff_ffff, result: RegMemTxResult::Unsupported };
+    for finished in [false, true] {
+        let (map, a, b) = build(finished);
+        let mut ids = vec![];
+        assert_eq!(map.mmio_write(&mut ids, 0, 0xabcd).result, RegMemTxResult::Unsupported, "finished={finished}");
+        assert_eq!(map.try_mmio_read_sized(&mut ids, 0, 4), refused, "finished={finished}");
+        assert_eq!((a.raw(), b.raw(), &ids), (0, 0, &vec![0, 0]));
+        // The one size the target admits still reaches it through the redirect.
+        assert!(map.mmio_write_sized(&mut ids, 0, 0x5a, 1).success());
+        assert_eq!((b.raw(), ids), (0x5a, vec![0, 0, 0]));
+    }
+
+    // Sibling identity views of one repeated family are a window each: both
+    // redirect (C++ reads 21 22 11 12 and resolves 0 0 1 1).
+    let mut map = RegisterMap::<Vec<u32>>::new(128, "D").unwrap();
+    let mut regs = Vec::new();
+    for (name, reset) in [("A", 11), ("B", 12), ("C", 21), ("D", 22)] {
+        regs.push(map.create_reg::<u32, 0>(RegDesc::new(name, 0, 32).reset(reset), None).unwrap());
+    }
+    let root = address_space("ROOT").map_repeat("r", 0, repeat(2).stride(64), |i| {
+        view("P", 64)
+            .map(&view("X", 16).identity(9, IdentityRemapMode::RedirectBank).map_register(&regs[i * 2], 0, 0), 0, 0)
+            .map(&view("Y", 16).identity(9, IdentityRemapMode::RedirectBank).map_register(&regs[i * 2 + 1], 0, 0), 16, 0)
+    }, 0);
+    map.apply_layout(&root).unwrap();
+    map.set_identity_resolver(|ids, request| {
+        ids.push(request.request_id);
+        Ok(request.request_id ^ 1)
+    }).unwrap();
+    map.finish().unwrap();
+    let mut ids = vec![];
+    assert_eq!([0, 16, 64, 80].map(|at| map.mmio_read(&mut ids, at)), [21, 22, 11, 12]);
+    assert_eq!(ids, [0, 0, 1, 1]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)] // Miri cannot call the native logging runtime.
+fn read_only_writes_are_logged_whether_or_not_a_hook_is_active() {
+    use register_framework::hlog::{self, LogLevel};
+    fn ro_writes(hooked: bool) -> Vec<(String, String)> {
+        let logger = hlog::create_module_logger(&format!("m3-ro-write-{hooked}"), LogLevel::Debug).unwrap();
+        let mut map = RegisterMap::<u32>::new(64, if hooked { "HOOK" } else { "PLAIN" }).unwrap();
+        for (index, policy) in [(0, LogPolicy::Normal), (1, LogPolicy::Trace), (2, LogPolicy::Hidden)] {
+            let _ = map.create_reg::<u32, 0>(RegDesc::new(["RN", "RT", "RH"][index], 4 * index as u64, 32).log(policy), None).unwrap();
+        }
+        let ro = map.create_reg::<u32, 0>(RegDesc::new("REGRO", 12, 32).access(Access::Ro), None).unwrap();
+        if hooked {
+            map.set_pre_access(|hooks, _| *hooks += 1).unwrap();
+        }
+        map.finish().unwrap();
+        map.set_logger(&logger);
+        let mut hooks = 0;
+        for level in [LogLevel::Debug, LogLevel::Trace] {
+            logger.set_level(level);
+            for index in 0..4 {
+                let _ = map.mmio_write(&mut hooks, 4 * index, 2);
+                let _ = map.mmio_read(&mut hooks, 4 * index);
+            }
+            let _ = map.try_mmio_read_sized(&mut hooks, 0, 3);
+        }
+        // Every access but a read-only write runs the hook.
+        assert_eq!(hooks, if hooked { 14 } else { 0 });
+        assert_eq!(ro.raw(), 0);
+        hlog::flush_all();
+        let text = std::fs::read_to_string(hlog::current_log_file().unwrap().unwrap()).unwrap();
+        text.lines()
+            .filter(|line| line.contains(&format!("m3-ro-write-{hooked}")) && line.contains("WRITE REGRO"))
+            .map(|line| {
+                let level = if line.contains("[debug]") { "debug" } else { "trace" };
+                let start = line.find("WRITE REGRO").unwrap_or(0);
+                (level.to_owned(), line[start..].to_owned())
+            })
+            .collect()
+    }
+    let plain = ro_writes(false);
+    let expected = [
+        ("debug", "WRITE REGRO: 0x0 -> 0x0 | txn=ignored-read-only | addr=0x0000000c | size=4B | write=0x2"),
+        ("trace", "WRITE REGRO: 0x0 -> 0x0 | txn=ignored-read-only | addr: 0x0000000c | size=4B | write=0x2 | mask=0xffffffff | route=DIRECT"),
+    ]
+    .map(|(level, record)| (level.to_owned(), record.to_owned()));
+    assert_eq!(plain, expected);
+    assert_eq!(ro_writes(true), expected);
+}
+
+#[test]
+fn narrow_coordinates_are_truncated_on_every_index_path() {
+    // The coordinate is narrowed to the type of its field before the resolver
+    // sees it, on the plan of a single derivation as on any other (C++ answers
+    // logical=0 and stores element 0 in both cases).
+    struct I;
+    struct O;
+    struct P;
+    fn build<V: RegisterRaw>(extra: bool) -> (RegisterMap<u64>, RegView<u32, u64, 1>) {
+        let mut map = RegisterMap::<u64>::new(2048, "D").unwrap();
+        let a = map.create_reg::<u32, 1>(RegDesc::new("A", 0, 32).array(&[257], &[4]), None).unwrap();
+        map.bind_index_resolver(FieldKey::<P>::new("P"), |seen, _, logical| {
+            *seen = u64::from(logical);
+            Ok(logical)
+        }).unwrap();
+        map.access_group("G").unwrap().member(&a).coordinate(FieldKey::<I, V>::new("I"), 0)
+            .derive(map_index(FieldKey::<O>::new("O")).using_resolver(FieldKey::<P>::new("P"))).install().unwrap();
+        if extra {
+            map.access_group("H").unwrap().member(&a).install().unwrap();
+        }
+        map.finish().unwrap();
+        (map, a)
+    }
+    for extra in [false, true] {
+        let (map, a) = build::<u8>(extra);
+        let mut seen = 99;
+        assert!(map.mmio_write(&mut seen, 1024, 9).success());
+        assert_eq!((seen, a.at(0).read(), a.at(256).read()), (0, 9, 0), "extra={extra}");
+    }
+    // A coordinate of a `u32` field reaches the resolver whole.
+    let (map, a) = build::<u32>(false);
+    let mut seen = 99;
+    assert!(map.mmio_write(&mut seen, 1024, 9).success());
+    assert_eq!((seen, a.at(0).read(), a.at(256).read()), (256, 0, 9));
+}
+
+#[test]
+fn access_groups_reject_a_repeated_name_and_a_repeated_member() {
+    let mut map = RegisterMap::<()>::new(64, "").unwrap();
+    let a = map.create_reg::<u32, 1>(RegDesc::new("A", 0, 32).array(&[2], &[4]), None).unwrap();
+    let b = map.create_reg::<u32, 1>(RegDesc::new("B", 8, 32).array(&[2], &[4]), None).unwrap();
+    let group = |map: &mut RegisterMap<()>, name: &str, register: &RegView<u32, (), 1>| {
+        map.access_group(name).unwrap().member(register).coordinate(I, 0)
+            .derive(map_index(O).using_resolver(P)).install()
+    };
+    group(&mut map, "g", &a).unwrap();
+    // A name a member already runs is refused before anything changes.
+    let error = group(&mut map, "g", &a).unwrap_err();
+    assert!(error.message.contains("access group g: is already installed on a member"), "{}", error.message);
+    assert!(!map.has_access_resolver(P), "the refused group leaves no required resolver behind");
+    // A member listed twice would run every derivation twice.
+    let error = map.access_group("twice").unwrap().member(&b).member(&b).install().unwrap_err();
+    assert!(error.message.contains("access group twice: lists a member twice"), "{}", error.message);
+    // Another register may run a group of that name.
+    group(&mut map, "g", &b).unwrap();
+    map.bind_index_resolver(P, |_, _, logical| Ok(logical)).unwrap();
+    map.finish().unwrap();
+    let read = RegMmioReadResult { value: 0, result: RegMemTxResult::Ok };
+    assert_eq!((map.try_read_sized(0, 4), map.try_read_sized(8, 4)), (read, read));
+}
+
+#[test]
+fn custom_commit_that_unwinds_takes_its_staging_back() {
+    for policy in [TransactionPolicy::LOW_TO_HIGH, TransactionPolicy::HIGH_TO_LOW] {
+        let mut map = RegisterMap::<()>::new(64, "DEV").unwrap();
+        let register = map.create_reg::<u64, 0>(
+            RegDesc::new("X", 0, 64).stable_id("X").transaction(policy),
+            None,
+        ).unwrap();
+        register.custom_behavior(|_, _, _, _| panic!("commit"), |_, value, _| *value).unwrap();
+        map.finish().unwrap();
+        // The first beat is staged; the one that completes the write unwinds.
+        let (stage, commit) = if policy == TransactionPolicy::LOW_TO_HIGH { (0, 4) } else { (4, 0) };
+        assert!(map.write(stage, 321).success());
+        let before = map.dump_state_compact().unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| map.write(commit, 10))).is_err());
+        // Storage, the staged beat and the snapshot bytes are what they were before it.
+        assert_eq!(map.dump_state_compact().unwrap(), before);
+        assert_eq!(register.raw(), 0);
+        assert!(catch_unwind(AssertUnwindSafe(|| map.write(commit, 10))).is_err());
+        assert_eq!(map.dump_state_compact().unwrap(), before);
+    }
+}
+
+#[test]
+fn explanation_stops_where_a_native_only_register_refuses_the_access() {
+    let mut map = RegisterMap::<()>::new(64, "D").unwrap();
+    map.create_reg::<u64, 0>(RegDesc::new("A", 0, 64).transaction(TransactionPolicy::NATIVE_ONLY), None).unwrap();
+    map.finish().unwrap();
+    let refused = "-> STOP: register accepts native aligned beats only";
+    let text = map.explain_access(0, 4, RegTransactionKind::Read, None);
+    assert!(text.contains("-> TRANSACTION native aligned beats only\n  -> STOP: register accepts native aligned beats only"), "{text}");
+    for kind in [RegTransactionKind::Read, RegTransactionKind::Write] {
+        let text = map.explain_access(0, 8, kind, None);
+        assert!(text.contains("-> DESTINATION D.A element=0") && !text.contains(refused), "{text}");
+        let text = map.explain_access(4, 4, kind, None);
+        assert!(text.contains(refused) && !text.contains("DESTINATION"), "{text}");
+    }
+    assert_eq!(map.try_read_sized(0, 4), RegMmioReadResult {
+        value: INVALID_READ_VALUE & 0xffff_ffff,
+        result: RegMemTxResult::Unsupported,
+    });
+}
+
+#[test]
+fn an_empty_entity_bundle_cannot_be_mapped() {
+    struct Empty;
+    impl EntityBundle for Empty {
+        fn bundle(&self) -> EntityBundleInfo {
+            EntityBundleInfo { base: 0, name: "Empty".to_owned(), registers: vec![] }
+        }
+    }
+    let mut map = RegisterMap::<()>::new(64, "").unwrap();
+    let a = map.create_reg::<u32, 0>(RegDesc::new("A", 0, 32), None).unwrap();
+    let layout = address_space("ROOT")
+        .map(&view("V", 32).map_entity(&Empty, 0, 0), 0, 0)
+        .map(&view("X", 4).map_register(&a, 0, 0), 32, 0);
+    let error = map.apply_layout(&layout).unwrap_err();
+    assert!(error.message.contains("cannot map an empty entity group: ROOT.V.Empty"), "{}", error.message);
+    // The refused layout changes nothing.
+    map.finish().unwrap();
+    assert!(map.write(0, 1).success());
+
+    // A map without registers keeps a root that maps nothing.
+    let mut empty = RegisterMap::<()>::new(64, "").unwrap();
+    empty.finish().unwrap();
+    assert_eq!(empty.try_read_sized(0, 4).result, RegMemTxResult::DecodeError);
+}
+
+#[test]
+fn over_aligned_zero_sized_callbacks_run_once_and_drop_once() {
+    #[repr(align(64))]
+    struct Aligned;
+    impl Drop for Aligned {
+        fn drop(&mut self) {
+            DROPS.with(|drops| drops.set(drops.get() + 1));
+        }
+    }
+    thread_local! {
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+        static DROPS: Cell<u32> = const { Cell::new(0) };
+    }
+    let mut map = RegisterMap::<()>::new(16, "").unwrap();
+    let a = map.create_reg::<u32, 0>(RegDesc::new("A", 0, 32), None).unwrap();
+    let b = map.create_reg::<u32, 0>(RegDesc::new("B", 4, 32), None).unwrap();
+    let (aa, bb) = (a.clone(), b.clone());
+    a.custom_behavior(
+        |_, _, value, _| value,
+        move |_, value, _| {
+            bb.write(9);
+            // A custom behavior is not replaced from inside an access; another
+            // register of the map is still writable.
+            assert!(aa.custom_behavior(|_, _, v: RegData, _| v, |_, v: &mut RegData, _| *v).is_err());
+            assert!(bb.try_on_read_value(|_, _| Ok(None)).is_err());
+            *value
+        },
+    ).unwrap();
+    let aligned = Aligned;
+    let on_read = move |_: &mut (), _: u32| {
+        std::hint::black_box(&aligned);
+        CALLS.with(|calls| calls.set(calls.get() + 1));
+        None
+    };
+    assert_eq!((std::mem::size_of_val(&on_read), std::mem::align_of_val(&on_read)), (0, 64));
+    let layout = address_space("ROOT").map(&view("V", 8).map_register(&a, 0, 0).map_register(&b, 4, 0), 0, 0);
+    map.apply_layout(&layout).unwrap();
+    map.read(0);
+    assert_eq!(b.raw(), 9);
+    b.on_read_value(on_read);
+    map.finish().unwrap();
+    map.read(4);
+    drop(map);
+    assert_eq!((CALLS.with(Cell::get), DROPS.with(Cell::get)), (1, 1));
+}
+
+#[test]
+fn nested_repeats_report_every_level_with_their_strides() {
+    let mut map = RegisterMap::<()>::new(512, "").unwrap();
+    let a = map.create_reg::<u32, 1>(RegDesc::new("A", 256, 32).array(&[6], &[4]), None).unwrap();
+    let root = address_space("ROOT").map_repeat("r", 0, repeat(2).stride(64), |i| {
+        view("P", 64).map_repeat("s", 0, repeat(3).stride(16), |j| view("C", 16).map_register(&a.at(i * 3 + j), 0, 0), 0)
+    }, 0);
+    map.apply_layout(&root).unwrap();
+    map.finish().unwrap();
+    let text = map.describe_layout(LayoutDetail::Full);
+    for row in [
+        "│ ROOT.r.P[i]                 │ 0x00000000..0x0000003f + i*0x00000040                │",
+        "│ ROOT.r.P[i].s.C[j]          │ 0x00000000..0x0000000f + i*0x00000040 + j*0x00000010 │",
+        "│ ROOT.r.P[i].s.C[j].REGISTER │ 0x00000000..0x00000003 + i*0x00000040 + j*0x00000010 │ VIEW → entity: A; priority=0; reset=GLOBAL; i=0..1, j=0..2 │",
+    ] {
+        assert!(text.contains(row), "{text}");
+    }
+}
+
+#[test]
+fn replaced_maps_and_failed_builds_expire_their_handles() {
+    let bank = || RegisterBank::<RegView<u32>>::build(space(), |map| map.create_reg(RegDesc::new("a", 0, 32), None));
+    let mut b = bank().unwrap();
+    let a = b.regs().clone();
+    b.clear();
+    assert!(!a.is_alive());
+    let mut b = bank().unwrap();
+    let a = b.regs().clone();
+    *b.map_mut() = RegisterMap::new(64, "new").unwrap();
+    assert!(!a.is_alive());
+
+    let mut escaped = None;
+    let failed = RegisterBank::<()>::build(space(), |map| {
+        escaped = Some(map.create_reg::<u32, 0>(RegDesc::new("e", 0, 32), None)?);
+        Err(Error::device("abort"))
+    });
+    assert!(failed.is_err() && !escaped.unwrap().is_alive());
+
+    for (name, id) in [("", ""), ("dup", "dup")] {
+        let mut map = RegisterMap::<()>::new(64, "").unwrap();
+        map.create_reg::<u32, 0>(RegDesc::new(name, 0, 32), None).unwrap();
+        if !name.is_empty() {
+            map.create_reg::<u32, 0>(RegDesc::new("b", 4, 32).stable_id(id), None).unwrap();
+        }
+        let error = map.finish().unwrap_err();
+        assert!(error.message.contains("duplicate/empty snapshot id or order"), "{}", error.message);
+    }
+}

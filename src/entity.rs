@@ -85,8 +85,15 @@ impl EntityArena {
         Some(unsafe { &mut *self.chunks[index / CHUNK][index % CHUNK].get().cast::<EntityState>() })
     }
 
+    /// Pointer to an entity. The layout keeps these for the life of the map,
+    /// so they come straight from the cell: a pointer cast from `get` would
+    /// be read-only and later writes to the entity would invalidate it.
     pub(crate) fn node(&self, index: u32) -> Option<NodePtr> {
-        self.get(index).map(|node| node as *const EntityState as NodePtr)
+        let index = index as usize;
+        (index < self.len).then(|| {
+            // SAFETY: every slot below `len` holds a live entity.
+            self.chunks[index / CHUNK][index % CHUNK].get().cast::<EntityState>()
+        })
     }
 
     /// Drops the entities pushed after the first `len`.
@@ -99,10 +106,13 @@ impl EntityArena {
         }
     }
 
+    /// Mutable entities. The chunks are shared and each entity is taken from
+    /// its cell: an exclusive borrow of a chunk would invalidate the entity
+    /// pointers the layout holds.
     pub(crate) fn entities_mut(&mut self) -> impl Iterator<Item = &mut EntityState> {
         let len = self.len;
-        self.chunks.iter_mut().zip(0..).flat_map(move |(chunk, index)| {
-            chunk.iter_mut().enumerate().filter(move |(k, _)| index * CHUNK + *k < len).map(|(_, slot)| {
+        self.chunks.iter().zip(0..).flat_map(move |(chunk, index)| {
+            chunk.iter().enumerate().filter(move |(k, _)| index * CHUNK + *k < len).map(|(_, slot)| {
                 // SAFETY: slots below `len` hold live entities and no other reference exists.
                 unsafe { (*slot.get()).assume_init_mut() }
             })

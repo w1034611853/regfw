@@ -1207,10 +1207,41 @@ impl FormulaDecoder {
             binding.single_metadata_only =
                 binding.single_index && node.single_index.as_ref().is_none_or(|plan| plan.metadata_only);
         }
+        // An 8-byte access covers two words. The fast path may serve it where
+        // every element of the mount starts 8-aligned and both words are the
+        // element's own: a reserve or an overlapping view would end the access
+        // before its second word on the generic path.
+        let paired: Box<[bool]> = self
+            .mounts
+            .iter()
+            .map(|mount| {
+                let binding = &self.bindings[mount.binding as usize];
+                binding.fast_size != 8
+                    || self.arrays[mount.array as usize].elements().all(|(linear, offset)| {
+                        let word = mount.base + offset;
+                        let mut entry = AliasEntry::hole(word);
+                        word % 8 == 0
+                            && self.decode(word, &mut entry).is_some()
+                            && entry.entry.node == binding.node
+                            && entry.entry.linear == binding.linear + linear
+                            && entry.entry.byte_offset == 0
+                            && entry.available >= 8
+                    })
+            })
+            .collect();
+        // Native access size the fast path may serve from this mount.
+        let native = |context: &MountContext| -> u8 {
+            let size = self.bindings[context.binding as usize].fast_size;
+            if size == 8 && !paired[context.mount as usize] {
+                0
+            } else {
+                size
+            }
+        };
         let eligible = |context: &MountContext| -> u8 {
             let binding = &self.bindings[context.binding as usize];
             let occupied = self.arrays[self.mounts[context.mount as usize].array as usize].occupied;
-            let occupied_ok = match binding.fast_size {
+            let occupied_ok = match native(context) {
                 1 | 2 | 4 => occupied == 4,
                 8 => occupied == 8,
                 _ => false,
@@ -1249,7 +1280,13 @@ impl FormulaDecoder {
                             for target in &view.identity_targets {
                                 match target {
                                     Some(index) => {
-                                        mapped &= eligible(&self.views[*index as usize].prepared[ordinal]);
+                                        // A redirect keeps the access size, so its
+                                        // target must hold that native size: then its
+                                        // width policy admits the access as well.
+                                        let target = &self.views[*index as usize].prepared[ordinal];
+                                        let same_size =
+                                            self.bindings[target.binding as usize].fast_size == binding.fast_size;
+                                        mapped &= u8::from(same_size) & eligible(target);
                                     }
                                     None => {
                                         mapped = 0;
@@ -1279,7 +1316,7 @@ impl FormulaDecoder {
                         Path::Generic
                     }
                 };
-                plans.push((path(1), path(2), binding.fast_size, request_id, mount_inner));
+                plans.push((path(1), path(2), native(context), request_id, mount_inner));
             }
         }
         let mut plans = plans.into_iter();

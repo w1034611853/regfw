@@ -71,9 +71,13 @@ impl EntityRef {
         }
     }
 
+    /// Node of the register inside `core`. A dangling weak handle keeps its
+    /// allocation, so equal pointers always mean the same live map.
+    ///
+    /// This must not upgrade the handle: the layout compiler and `install`
+    /// call it while they hold the map's only mutable borrow.
     pub(crate) fn resolve(&self, core: &MapCore) -> Result<NodePtr, Error> {
-        let owner = self.owner.upgrade().ok_or_else(|| Error::configuration("register handle expired"))?;
-        if !std::ptr::eq(Rc::as_ptr(&owner), core) {
+        if !self.owner.ptr_eq(&core.self_ref) {
             return Err(Error::configuration("cross-map entity"));
         }
         core.arena.node(self.entity).ok_or_else(|| Error::configuration("register handle expired"))
@@ -700,14 +704,16 @@ pub(crate) fn install_default_layout(core: &mut MapCore) -> Result<(), Error> {
     } else {
         core.name_prefix.as_str()
     };
-    let mut root = ViewDescription::new(name)
-        .with_size(size)
-        .with_target(WindowTarget::Bundle {
+    let mut root = ViewDescription::new(name).with_size(size);
+    // A map without registers keeps a root that maps nothing.
+    if !nodes.is_empty() {
+        root.use_ = Use::Mapping;
+        root.target = Some(WindowTarget::Bundle {
             nodes,
             base: 0,
             name: core.name_prefix.clone(),
         });
-    root.use_ = Use::Mapping;
+    }
     compile_layout(core, &root, true, Rules::Dynamic)
 }
 
@@ -823,6 +829,9 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
         let mut spans: Vec<(NodePtr, u32, u32)> = Vec::new();
         let origin = match self.flat[id].window.target.as_ref().expect("a mapping has a target") {
             WindowTarget::Bundle { nodes, base, .. } => {
+                if nodes.is_empty() {
+                    return Err(fail(format!("cannot map an empty entity group: {name}")));
+                }
                 for node in nodes {
                     let node = node.resolve(self.core).map_err(|error| fail(format!("{}: {name}", error.message)))?;
                     spans.push((node, 0, entity(node).element_count()));
@@ -918,9 +927,12 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
                 name: flat.name.clone(),
                 resolver: None,
             };
+            // Sibling identity views of one family sit at different offsets:
+            // each is a window of its own, or only the first would redirect.
             let known = identities.iter().position(|family| {
                 let w = &family.window;
                 w.base == window.base
+                    && w.region_offset == window.region_offset
                     && w.count == window.count
                     && w.stride == stride
                     && w.aperture_size == window.aperture_size
