@@ -723,6 +723,44 @@ fn redirected_access_keeps_the_width_policy_of_its_target() {
 }
 
 #[test]
+fn equal_width_redirected_writes_keep_the_mapped_fast_path() {
+    // A 4-byte write whose redirect target holds 4 bytes is served on the
+    // mapped fast path of a finished map: it agrees with the generic engine of
+    // an unfinished one, while the mismatched width above stays refused.
+    let build = |finish| {
+        let mut map = RegisterMap::<Vec<u32>>::new(128, "D").unwrap();
+        let a = map.create_reg::<u32, 0>(RegDesc::new("A", 0, 32), None).unwrap();
+        let b = map.create_reg::<u32, 0>(RegDesc::new("B", 0, 32), None).unwrap();
+        let root = address_space("ROOT").map_repeat("r", 0, repeat(2).stride(64), |i| {
+            let v = view("V", 16).identity(9, IdentityRemapMode::RedirectBank);
+            if i == 0 { v.map_register(&a, 0, 0) } else { v.map_register(&b, 0, 0) }
+        }, 0);
+        map.apply_layout(&root).unwrap();
+        map.set_identity_resolver(|ids, request| {
+            ids.push(request.request_id);
+            Ok(request.request_id ^ 1)
+        }).unwrap();
+        if finish {
+            map.finish().unwrap();
+        }
+        (map, a, b)
+    };
+    let (fast, fast_a, fast_b) = build(true);
+    let (generic, generic_a, generic_b) = build(false);
+    let (mut fast_ids, mut generic_ids) = (vec![], vec![]);
+    assert_eq!(
+        fast.mmio_write(&mut fast_ids, 0, 0xabcd).result,
+        generic.mmio_write(&mut generic_ids, 0, 0xabcd).result,
+    );
+    assert_eq!(fast_ids, generic_ids);
+    // The write lands on the register of the redirected bank, not on its source.
+    assert_eq!((fast_a.raw(), fast_b.raw()), (generic_a.raw(), generic_b.raw()));
+    assert_eq!((fast_a.raw(), fast_b.raw()), (0, 0xabcd));
+    assert_eq!(fast.mmio_read(&mut fast_ids, 0), 0xabcd);
+    assert_eq!(fast_ids, [0, 0]);
+}
+
+#[test]
 #[cfg_attr(miri, ignore)] // Miri cannot call the native logging runtime.
 fn read_only_writes_are_logged_whether_or_not_a_hook_is_active() {
     use register_framework::hlog::{self, LogLevel};

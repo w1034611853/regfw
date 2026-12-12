@@ -1283,10 +1283,13 @@ impl FormulaDecoder {
                                         // A redirect keeps the access size, so its
                                         // target must hold that native size: then its
                                         // width policy admits the access as well.
+                                        // An equal width keeps both directions of the
+                                        // target, read and write alike; a mismatched
+                                        // one keeps neither.
                                         let target = &self.views[*index as usize].prepared[ordinal];
                                         let same_size =
                                             self.bindings[target.binding as usize].fast_size == binding.fast_size;
-                                        mapped &= u8::from(same_size) & eligible(target);
+                                        mapped &= if same_size { eligible(target) } else { 0 };
                                     }
                                     None => {
                                         mapped = 0;

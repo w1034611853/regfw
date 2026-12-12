@@ -1228,7 +1228,8 @@ impl MapCore {
 /// The builder is invariant in `Ctx`: a derivation is tied to the device
 /// context its callbacks were written for.
 ///
-/// ```compile_fail
+/// ```rust,compile_fail,E0308
+/// use register_framework::DerivationBuilder;
 /// type Static = fn(&'static str);
 /// type Any = fn(&str);
 /// fn coerce(d: DerivationBuilder<Static>) -> DerivationBuilder<Any> {
@@ -1326,7 +1327,8 @@ impl<Ctx: 'static> DerivationBuilder<Ctx> {
 /// The group is invariant in `Ctx`: its callbacks are written for one device
 /// context, and a covariant group would let a derivation reach the map of another.
 ///
-/// ```compile_fail
+/// ```rust,compile_fail,E0308
+/// use register_framework::AccessGroup;
 /// type Static = fn(&'static str);
 /// type Any = fn(&str);
 /// fn coerce<'a>(g: AccessGroup<'a, Static>) -> AccessGroup<'a, Any> {
