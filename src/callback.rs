@@ -24,6 +24,7 @@ const INLINE_BYTES: usize = 2 * mem::size_of::<usize>();
 pub(crate) struct CallbackStorage {
     inline: UnsafeCell<[MaybeUninit<usize>; 2]>,
     heap: Option<(NonNull<u8>, Layout)>,
+    external: Option<NonNull<u8>>,
     drop_fn: Option<unsafe fn(*mut ())>,
 }
 
@@ -32,9 +33,13 @@ impl CallbackStorage {
         let mut storage = Self {
             inline: UnsafeCell::new([MaybeUninit::uninit(); 2]),
             heap: None,
+            external: None,
             drop_fn: None,
         };
-        if mem::size_of::<F>() <= INLINE_BYTES && mem::align_of::<F>() <= mem::align_of::<usize>() {
+        if mem::size_of::<F>() == 0 {
+            storage.external = Some(NonNull::<F>::dangling().cast());
+            mem::forget(value);
+        } else if mem::size_of::<F>() <= INLINE_BYTES && mem::align_of::<F>() <= mem::align_of::<usize>() {
             // SAFETY: the inline buffer holds `F` and nothing references it yet.
             unsafe { ptr::write(storage.inline.get().cast::<F>(), value) };
         } else {
@@ -47,7 +52,9 @@ impl CallbackStorage {
             // SAFETY: the allocation succeeded and holds `F`.
             unsafe { ptr::write(target.cast::<F>(), value) };
             // SAFETY: `alloc` returned a non-null pointer.
-            storage.heap = Some(unsafe { (NonNull::new_unchecked(target), layout) });
+            let target = unsafe { NonNull::new_unchecked(target) };
+            storage.heap = Some((target, layout));
+            storage.external = Some(target);
         }
         if mem::needs_drop::<F>() {
             storage.drop_fn = Some(drop_callable::<F>);
@@ -58,8 +65,8 @@ impl CallbackStorage {
     /// Where the callable lives.
     #[inline(always)]
     pub(crate) fn get(&self) -> *mut () {
-        match self.heap {
-            Some((ptr, _)) => ptr.as_ptr().cast(),
+        match self.external {
+            Some(ptr) => ptr.as_ptr().cast(),
             None => self.inline.get().cast(),
         }
     }
@@ -71,15 +78,23 @@ unsafe fn drop_callable<F>(target: *mut ()) {
 
 impl Drop for CallbackStorage {
     fn drop(&mut self) {
+        struct Deallocate(Option<(NonNull<u8>, Layout)>);
+        impl Drop for Deallocate {
+            fn drop(&mut self) {
+                if let Some((ptr, layout)) = self.0 {
+                    // SAFETY: this is the allocation returned by `alloc` above.
+                    unsafe { std::alloc::dealloc(ptr.as_ptr(), layout) };
+                }
+            }
+        }
+        let deallocate = Deallocate(self.heap);
         // SAFETY: `target` holds the callable installed by `new`, exactly once.
         unsafe {
             if let Some(drop_fn) = self.drop_fn {
                 drop_fn(self.get());
             }
-            if let Some((ptr, layout)) = self.heap {
-                std::alloc::dealloc(ptr.as_ptr(), layout);
-            }
         }
+        drop(deallocate);
     }
 }
 
@@ -153,6 +168,19 @@ pub(crate) fn condition_callback<
         (*target.cast::<F>())(&mut *ctx.cast::<Ctx>(), info)
     }
     ConditionCallback::new(f, call::<Ctx, F>)
+}
+
+pub(crate) fn static_condition_callback<F: Fn(&RegAccessInfo) -> Result<bool, Error> + 'static>(
+    f: F,
+) -> ConditionCallback {
+    unsafe fn call<F: Fn(&RegAccessInfo) -> Result<bool, Error>>(
+        target: *mut (),
+        _: CtxPtr,
+        info: &RegAccessInfo,
+    ) -> Result<bool, Error> {
+        (*target.cast::<F>())(info)
+    }
+    ConditionCallback::new(f, call::<F>)
 }
 
 /// Adapts an index resolver that needs the full access info.

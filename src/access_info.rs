@@ -2,11 +2,13 @@
 //!
 //! MMIO keeps two sizes of context. [`ScalarAccessFrame`] is the small frame
 //! the fast paths carry; [`RegAccessInfo`] is assembled from it only when a
-//! callback or hook actually receives it. Access fields borrow map-owned
-//! scratch during the access; cloning an info owns its records.
+//! callback or hook actually receives it. Access fields borrow scratch owned
+//! by their individual access frame; cloning an info owns its records.
 
 use std::any::TypeId;
+use std::cell::UnsafeCell;
 use std::ops::Deref;
+use std::ptr;
 
 use crate::decoder::MountContext;
 use crate::types::*;
@@ -33,7 +35,7 @@ pub(crate) type FieldArray = [StoredField; MAX_REG_ACCESS_FIELDS];
 #[derive(Debug)]
 enum FieldEntries {
     Detached,
-    /// Map-owned scratch, valid while the access runs.
+    /// Per-frame scratch, valid while the access runs.
     Borrowed(*mut FieldArray),
     Owned(Box<FieldArray>),
 }
@@ -178,7 +180,7 @@ pub struct RegAccessInfo<'a> {
     pub stored_before: RegData,
     pub stored_after: RegData,
     pub register_width_bits: u32,
-    pub(crate) wide_values: Option<&'a WideAccessValues>,
+    pub(crate) wide_values: Option<Box<WideAccessValues>>,
     pub route: AccessRoute,
     pub alias_access_policy: AliasAccessPolicy,
     pub source_instance: Option<u32>,
@@ -228,8 +230,8 @@ impl<'a> RegAccessInfo<'a> {
 
     /// Full values of a wide register access.
     #[inline(always)]
-    pub fn wide(&self) -> Option<&'a WideAccessValues> {
-        self.wide_values
+    pub fn wide(&self) -> Option<&WideAccessValues> {
+        self.is_wide().then_some(self.wide_values.as_deref()).flatten()
     }
 
     #[inline(always)]
@@ -355,8 +357,7 @@ impl ScalarReadContext {
     }
 }
 
-/// Map-owned buffers for the access fields of one access. The device contract
-/// permits one access at a time.
+/// Field buffers owned by one access frame, keeping nested dispatch disjoint.
 pub(crate) struct AccessScratch {
     pub index: FieldArray,
     pub mapped: FieldArray,
@@ -399,8 +400,7 @@ pub(crate) struct MappedAccessFrame<'a> {
     pub policy: AliasAccessPolicy,
     pub instance: Option<u32>,
     pub used: bool,
-    pub index_scratch: *mut FieldArray,
-    pub mapped_scratch: *mut FieldArray,
+    pub scratch: UnsafeCell<AccessScratch>,
 }
 
 impl MappedAccessFrame<'_> {
@@ -435,8 +435,11 @@ impl MappedAccessFrame<'_> {
         i.access_group = self.group;
         i.index_fields = RegAccessFieldSet::EMPTY;
         i.mapped_fields = RegAccessFieldSet::EMPTY;
-        i.index_fields.borrow(self.index_scratch);
-        i.mapped_fields.borrow(self.mapped_scratch);
+        // SAFETY: this scratch belongs exclusively to this mapped access frame.
+        unsafe {
+            i.index_fields.borrow(ptr::addr_of_mut!((*self.scratch.get()).index));
+            i.mapped_fields.borrow(ptr::addr_of_mut!((*self.scratch.get()).mapped));
+        }
         if let Some(mapping) = self.mapping {
             i.index_fields.push(StoredField {
                 key: mapping.source,

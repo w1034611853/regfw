@@ -14,7 +14,7 @@
 //! Neither report runs a device function.
 
 use register_framework::{
-    address_space, at, entity, reg_access_fields, reg_device, reg_entity, repeat, view, Access, Error,
+    address_space, at, reg_access_fields, reg_device, reg_entity, repeat, view, Access, Error,
     IdentityRemapMode, IdentityResolveRequest, LayoutDetail, RegAccessInfo, RegMemTxResult, RegTransactionKind,
     RegisterBank, RegisterSpaceSpec, ResetRequest, ResetScope, ResetScopeKind, TransactionPolicy,
 };

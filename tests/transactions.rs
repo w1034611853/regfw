@@ -164,17 +164,18 @@ fn native_only_registers_serve_whole_aligned_words() {
 }
 
 #[test]
-fn the_top_word_of_an_odd_width_register_is_padded() {
+fn the_top_word_of_an_odd_width_register_uses_its_exact_tail() {
     let (map, _, _, odd) = device(TransactionPolicy::NATIVE_ONLY).unwrap();
     let mut ctx = Beats::default();
     // Nine bytes: `0x01_0203_0405_0607_0809`.
     odd.write(WideValue::from_words(&[0x0203_0405_0607_0809, 0x01]));
     assert_eq!(word(&map, &mut ctx, 0x40, 8), 0x0203_0405_0607_0809);
-    assert_eq!(word(&map, &mut ctx, 0x48, 8), 0x01);
+    assert_eq!(word(&map, &mut ctx, 0x48, 1), 0x01);
+    assert_eq!(status(&map, &mut ctx, 0x48, 8), RegMemTxResult::Unsupported);
 
-    // Bytes past the value read as zero and ignore writes.
-    assert_eq!(put(&map, &mut ctx, 0x48, 0xff00_0000_0000_0001, 8), RegMemTxResult::Ok);
-    assert_eq!((word(&map, &mut ctx, 0x48, 8), odd.read().0[1]), (1, 1));
+    assert_eq!(put(&map, &mut ctx, 0x48, 0xff00_0000_0000_0001, 8), RegMemTxResult::Unsupported);
+    assert_eq!(put(&map, &mut ctx, 0x48, 0x01, 1), RegMemTxResult::Ok);
+    assert_eq!((word(&map, &mut ctx, 0x48, 1), odd.read().0[1]), (1, 1));
 }
 
 #[test]
@@ -266,5 +267,5 @@ fn an_eight_byte_access_needs_a_register_that_holds_it() {
     assert_eq!(map.try_read_sized(0x10, 3).result, RegMemTxResult::Unsupported);
     assert_eq!(map.try_read_sized(0x11, 2).result, RegMemTxResult::Unsupported);
     assert_eq!(map.try_read_sized(0x12, 8).result, RegMemTxResult::Unsupported);
-    assert_eq!(map.try_read_sized(0x10, 8).result, RegMemTxResult::DecodeError);
+    assert_eq!(map.try_read_sized(0x10, 8).result, RegMemTxResult::Unsupported);
 }

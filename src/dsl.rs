@@ -475,6 +475,16 @@ macro_rules! __reg_bundle {
         $smeta:tt $svis:tt $gdefs:tt
         [$($fields:tt)*] [$($descs:tt)*] [$($views:tt)*] [$($refs:tt)*] [$($reset:tt)*]
         [$($gdescs:tt)*] [$($mfields:tt)*] [$($mbuild:tt)*] [$($mout:tt)*] [$($mreset:tt)*] $layout:tt
+        access_groups { $($groups:tt)* } $($rest:tt)*) => {
+        $crate::__reg_bundle!{@body $name $ctx $kind $this $map $scope $nodes $out $smeta $svis $gdefs
+            [$($fields)*] [$($descs)*] [$($views)*] [$($refs)*] [$($reset)*]
+            [$($gdescs)*] [$($mfields)*] [$($mbuild)*] [$($mout)*] [$($mreset)*] $layout
+            groups { $($groups)* } $($rest)*}
+    };
+    (@body $name:ident $ctx:ident $kind:ident $this:ident $map:ident $scope:ident $nodes:ident $out:ident
+        $smeta:tt $svis:tt $gdefs:tt
+        [$($fields:tt)*] [$($descs:tt)*] [$($views:tt)*] [$($refs:tt)*] [$($reset:tt)*]
+        [$($gdescs:tt)*] [$($mfields:tt)*] [$($mbuild:tt)*] [$($mout:tt)*] [$($mreset:tt)*] $layout:tt
         $(#[$attr:meta])* groups {
             $(
                 $(#[$gmeta:meta])* $gvis:vis $group:ident $(: $gty:ty)? = {
@@ -515,7 +525,7 @@ macro_rules! __reg_bundle {
             [$($mfields)* $( $(#[$mmeta])* $mvis $member: $mty, )*]
             [$($mbuild)*
                 $( $member: <$mty>::build($map, $scope.member(
-                    stringify!($member), entity() $(. $method($($arg)*))*)?)?, )*]
+                    stringify!($member), $crate::dsl::entity() $(. $method($($arg)*))*)?)?, )*]
             [$($mout)* $( $crate::EntityBundle::registers_into(&$this.$member, $out); )*]
             [$($mreset)* $( $crate::EntityBundle::reset(&$this.$member); )*]
             $layout $($rest)*}
@@ -535,7 +545,7 @@ macro_rules! __reg_bundle {
             [$($mfields)* $( $(#[$mmeta])* $mvis $array: [$ety; $count], )*]
             [$($mbuild)*
                 $( $array: $crate::dsl::repeat($map, |index| $scope.repeat_member(
-                    stringify!($array), index, entity() $(. $method($($arg)*))*), <$ety>::build)?, )*]
+                    stringify!($array), index, $crate::dsl::entity() $(. $method($($arg)*))*), <$ety>::build)?, )*]
             [$($mout)* $( for instance in &$this.$array {
                 $crate::EntityBundle::registers_into(instance, $out); } )*]
             [$($mreset)* $( for instance in &$this.$array { $crate::EntityBundle::reset(instance); } )*]
@@ -550,6 +560,36 @@ macro_rules! __reg_bundle {
         $crate::__reg_bundle!{@body $name $ctx $kind $this $map $scope $nodes $out $smeta $svis $gdefs
             [$($fields)*] [$($descs)*] [$($views)*] [$($refs)*] [$($reset)*]
             [$($gdescs)*] [$($mfields)*] [$($mbuild)*] [$($mout)*] [$($mreset)*] { |$dev $body } $($rest)*}
+    };
+    (@body $name:ident $ctx:ident $kind:ident $this:ident $map:ident $scope:ident $nodes:ident $out:ident
+        $smeta:tt $svis:tt $gdefs:tt
+        [$($fields:tt)*] [$($descs:tt)*] [$($views:tt)*] [$($refs:tt)*] [$($reset:tt)*]
+        [$($gdescs:tt)*] [$($mfields:tt)*] [$($mbuild:tt)*] [$($mout:tt)*] [$($mreset:tt)*] $layout:tt
+        $(#[$m1:meta])* $v1:vis $f1:ident : $t1:ty = $d1:expr ;
+        $(#[$m2:meta])* $v2:vis $f2:ident : $t2:ty = $d2:expr ;
+        $(#[$m3:meta])* $v3:vis $f3:ident : $t3:ty = $d3:expr ;
+        $(#[$m4:meta])* $v4:vis $f4:ident : $t4:ty = $d4:expr ; $($rest:tt)*) => {
+        $crate::__reg_bundle!{@body $name $ctx $kind $this $map $scope $nodes $out $smeta $svis $gdefs
+            [$($fields)*
+                $(#[$m1])* $v1 $f1: $crate::RegView<$t1, $ctx, { ($d1).rank as usize }>,
+                $(#[$m2])* $v2 $f2: $crate::RegView<$t2, $ctx, { ($d2).rank as usize }>,
+                $(#[$m3])* $v3 $f3: $crate::RegView<$t3, $ctx, { ($d3).rank as usize }>,
+                $(#[$m4])* $v4 $f4: $crate::RegView<$t4, $ctx, { ($d4).rank as usize }>,]
+            [$($descs)*
+                $crate::RegDesc { name: stringify!($f1), value_bits: <$t1 as $crate::RegisterValue>::BITS as u32, ..$crate::__reg_bundle!(@unwrap { $d1 }) },
+                $crate::RegDesc { name: stringify!($f2), value_bits: <$t2 as $crate::RegisterValue>::BITS as u32, ..$crate::__reg_bundle!(@unwrap { $d2 }) },
+                $crate::RegDesc { name: stringify!($f3), value_bits: <$t3 as $crate::RegisterValue>::BITS as u32, ..$crate::__reg_bundle!(@unwrap { $d3 }) },
+                $crate::RegDesc { name: stringify!($f4), value_bits: <$t4 as $crate::RegisterValue>::BITS as u32, ..$crate::__reg_bundle!(@unwrap { $d4 }) },]
+            [$($views)*
+                $f1: <$crate::RegView<$t1, $ctx, { ($d1).rank as usize }>>::adopt($crate::dsl::next_node(&mut $nodes)),
+                $f2: <$crate::RegView<$t2, $ctx, { ($d2).rank as usize }>>::adopt($crate::dsl::next_node(&mut $nodes)),
+                $f3: <$crate::RegView<$t3, $ctx, { ($d3).rank as usize }>>::adopt($crate::dsl::next_node(&mut $nodes)),
+                $f4: <$crate::RegView<$t4, $ctx, { ($d4).rank as usize }>>::adopt($crate::dsl::next_node(&mut $nodes)),]
+            [$($refs)* $out.push($crate::EntityRef::new(&$this.$f1)); $out.push($crate::EntityRef::new(&$this.$f2));
+                $out.push($crate::EntityRef::new(&$this.$f3)); $out.push($crate::EntityRef::new(&$this.$f4));]
+            [$($reset)* $crate::EntityRef::new(&$this.$f1).reset(); $crate::EntityRef::new(&$this.$f2).reset();
+                $crate::EntityRef::new(&$this.$f3).reset(); $crate::EntityRef::new(&$this.$f4).reset();]
+            [$($gdescs)*] [$($mfields)*] [$($mbuild)*] [$($mout)*] [$($mreset)*] $layout $($rest)*}
     };
     (@body $name:ident $ctx:ident $kind:ident $this:ident $map:ident $scope:ident $nodes:ident $out:ident
         $smeta:tt $svis:tt $gdefs:tt

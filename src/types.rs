@@ -258,10 +258,9 @@ impl WideRegData {
 // Register values
 // ---------------------------------------------------------------------------
 
-/// End of the top 8-byte word of a register of `bytes` bytes: the value
-/// itself, or its padding when the register is wider than 64 bits.
+/// Exact end of a register's value bytes; wide tail padding is not bus-addressable.
 pub(crate) const fn word_end(bytes: u32) -> u32 {
-    if bytes > 8 { bytes.next_multiple_of(8) } else { bytes }
+    bytes
 }
 
 /// Raw storage type of a register value.

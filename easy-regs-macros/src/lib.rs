@@ -34,8 +34,8 @@
 //! map.finish().unwrap();
 //! control.set_start(true).set_queue(u4::new(5));
 //! assert!((control.start(), control.queue()) == (true, u4::new(5)));
-//! // A reserved field has no accessor, but a dump still lists it.
-//! assert_eq!(reg_dump!(&control).to_string(), "  DEV.CONTROL = 0x0000000b {start=1, queue=0x5, reserved_i=0}\n");
+//! // Reserved fields have neither accessors nor dump entries.
+//! assert_eq!(reg_dump!(&control).to_string(), "  DEV.CONTROL = 0x0000000b {start=1, queue=0x5}\n");
 //! ```
 
 use proc_macro::TokenStream;
@@ -134,13 +134,24 @@ fn expand_easy_regs(framework: &Path, module: &mut ItemMod) -> Result<()> {
     let mut generated: Vec<Item> = Vec::new();
     let mut extensions = Vec::new();
     for register in &registers {
-        generated.extend(register_items(register, framework)?);
-        extensions.push(format_ident!("{}EasyRegExt", register.ident));
+        let cfg: Vec<Attribute> = register.attrs.iter().filter(|attr| attr.path().is_ident("cfg")).cloned().collect();
+        let mut items = register_items(register, framework)?;
+        for item in &mut items {
+            let attrs = match item {
+                Item::Impl(item) => &mut item.attrs,
+                Item::Trait(item) => &mut item.attrs,
+                _ => continue,
+            };
+            attrs.extend(cfg.clone());
+        }
+        generated.extend(items);
+        extensions.push((format_ident!("{}EasyRegExt", register.ident), cfg));
     }
+    let exports = extensions.iter().map(|(extension, cfg)| quote!(#(#cfg)* pub use super::#extension;));
     generated.push(parse_quote! {
         /// The extension traits of the registers of this module.
         pub mod easy_regs_prelude {
-            #(pub use super::#extensions;)*
+            #(#exports)*
         }
     });
     // `#[easy(..)]` is consumed here; it must not reach rustc or bilge.
@@ -184,7 +195,6 @@ fn register_items(register: &ItemStruct, framework: &Path) -> Result<Vec<Item>> 
             }
             _ => None,
         };
-        dumps.push(dump_field(numbered.as_ref().unwrap_or(getter), ty, framework));
         let text = getter.to_string();
         if numbered.is_some()
             || text.starts_with("reserved")
@@ -194,6 +204,7 @@ fn register_items(register: &ItemStruct, framework: &Path) -> Result<Vec<Item>> 
         {
             continue;
         }
+        dumps.push(dump_field(getter, ty, framework));
         methods.extend(accessors(getter, ty, name, framework));
     }
     let signatures = methods.iter().map(|(signature, _)| quote!(#signature;));

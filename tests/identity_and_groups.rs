@@ -40,7 +40,7 @@ fn identity_device<Ctx: 'static>(
     finish: bool,
 ) -> Result<(RegisterMap<Ctx>, [R<Ctx>; 2]), Error> {
     let mut map = RegisterMap::<Ctx>::new(SIZE, name)?;
-    let vf = [R::new(&mut map, None)?, R::new(&mut map, None)?];
+    let vf = [R::new(&mut map, Some(0))?, R::new(&mut map, Some(1))?];
     let views: Vec<AddressView> = vf.iter().map(|regs| view("REGS", 0x100).map_entity(regs, 0, 0)).collect();
     let device = view("DEVICE", 0x200).map_repeat(
         "VF",
@@ -110,13 +110,14 @@ fn hooks_see_the_resolved_identity() {
         let (map, vf) = identity_device(
             "HOOKED_IDENTITY",
             |map, vf| {
-                let value = vf[1].value;
+                let value = vf[1].value.clone();
+                let resolver_value = value.clone();
                 map.bind_window_resolver(ROUTE, move |ctx: &mut Hooked, req| {
                     if ctx.phase == 0 {
-                        value.write(35);
+                        resolver_value.write(35);
                     }
                     if ctx.phase == 2 {
-                        value.write(50);
+                        resolver_value.write(50);
                     }
                     Ok(req.request_id ^ 1)
                 })?;
@@ -190,8 +191,8 @@ fn mapped_device<Ctx: 'static>(
 ) -> Result<(RegisterMap<Ctx>, Mapped<Ctx>), Error> {
     let mut map = RegisterMap::<Ctx>::new(SIZE, name)?;
     let mut vf = Vec::new();
-    for _ in 0..4 {
-        let fields = Fields::new(&mut map)?;
+    for instance in 0..4 {
+        let fields = Fields::new(&mut map, Some(instance))?;
         fields.install(&mut map)?;
         vf.push(fields);
     }
@@ -230,7 +231,7 @@ fn make_mapped(map: &mut RegisterMap<MappedState>, regs: &Mapped<MappedState>) -
     map.bind_window_resolver(ROUTE, |ctx: &mut MappedState, req| Ok((req.request_id + ctx.shift) % 4))?;
     common::bind_fields!(map, shift);
     for fields in &regs.vf {
-        let table = fields.table;
+        let table = &fields.table;
         table.on_write(|ctx: &mut MappedState, old: u32, info| {
             ctx.count += u64::from(old)
                 + info.stored_after
@@ -346,8 +347,8 @@ struct Word<Ctx: 'static = ()> {
 }
 
 impl<Ctx: 'static> Word<Ctx> {
-    fn new(map: &mut RegisterMap<Ctx>) -> Result<Self, Error> {
-        Ok(Self { value: map.create_reg::<u32, 0>(RegDesc::new("VALUE", 0, 32), None)? })
+    fn new(map: &mut RegisterMap<Ctx>, instance: Option<u32>) -> Result<Self, Error> {
+        Ok(Self { value: map.create_reg::<u32, 0>(RegDesc::new("VALUE", 0, 32), instance)? })
     }
 }
 
@@ -365,7 +366,7 @@ impl<Ctx: 'static> EntityBundle for Word<Ctx> {
 /// the resolver is keyed with `ROUTE` when `keyed` is set, global otherwise.
 fn identity_io<Ctx: 'static>(name: &str, keyed: bool) -> Result<(RegisterMap<Ctx>, [Word<Ctx>; 2]), Error> {
     let mut map = RegisterMap::<Ctx>::new(0x200, name)?;
-    let vf = [Word::new(&mut map)?, Word::new(&mut map)?];
+    let vf = [Word::new(&mut map, Some(0))?, Word::new(&mut map, Some(1))?];
     let views: Vec<AddressView> =
         vf.iter().map(|word| view("VF", 0x100).map_entity(word, 0, 0).identity(7, IdentityRemapMode::RedirectBank)).collect();
     let space = address_space("IO").map_repeat(
@@ -497,8 +498,8 @@ struct Indexed<Ctx: 'static = ()> {
 }
 
 impl<Ctx: 'static> Indexed<Ctx> {
-    fn new(map: &mut RegisterMap<Ctx>) -> Result<Self, Error> {
-        Ok(Self { value: map.create_reg::<u32, 1>(RegDesc::new("VALUE", 0, 32).array(&[2], &[4]), None)? })
+    fn new(map: &mut RegisterMap<Ctx>, instance: Option<u32>) -> Result<Self, Error> {
+        Ok(Self { value: map.create_reg::<u32, 1>(RegDesc::new("VALUE", 0, 32).array(&[2], &[4]), instance)? })
     }
 
     fn install(&self, map: &mut RegisterMap<Ctx>) -> Result<(), Error> {
@@ -521,7 +522,7 @@ impl<Ctx: 'static> EntityBundle for Indexed<Ctx> {
 
 fn indexed<Ctx: 'static>(name: &str) -> Result<(RegisterMap<Ctx>, Indexed<Ctx>), Error> {
     let mut map = RegisterMap::<Ctx>::new(0x100, name)?;
-    let regs = Indexed::new(&mut map)?;
+    let regs = Indexed::new(&mut map, None)?;
     regs.install(&mut map)?;
     Ok((map, regs))
 }
@@ -635,7 +636,7 @@ struct Observation {
 /// `X[2]` behind an identity family, as `test_resolver_lifetime` uses it.
 fn lifetime_device<Ctx: 'static>(name: &str) -> Result<(RegisterMap<Ctx>, [Indexed<Ctx>; 2]), Error> {
     let mut map = RegisterMap::<Ctx>::new(128, name)?;
-    let vf = [Indexed::new(&mut map)?, Indexed::new(&mut map)?];
+    let vf = [Indexed::new(&mut map, Some(0))?, Indexed::new(&mut map, Some(1))?];
     for words in &vf {
         words.install(&mut map)?;
     }
@@ -653,12 +654,13 @@ fn a_hook_sees_the_value_of_the_element_the_resolver_selected() {
             for width in [1u8, 2, 4] {
                 let (mut map, vf) = lifetime_device::<Observation>("LIFE").unwrap();
                 map.bind_window_resolver(ROUTE, |_: &mut Observation, _| Ok(1)).unwrap();
-                let words = vf[1].value;
+                let words = vf[1].value.clone();
+                let selected_words = words.clone();
                 // The resolver changes both elements, then selects one.
                 let select = move |ctx: &mut Observation| {
                     ctx.calls += 1;
-                    words.at(1).write(33);
-                    words.at(0).write(44);
+                    selected_words.at(1).write(33);
+                    selected_words.at(0).write(44);
                     ctx.selected
                 };
                 if light {
@@ -675,9 +677,10 @@ fn a_hook_sees_the_value_of_the_element_the_resolver_selected() {
                     })
                     .unwrap();
                 }
+                let pre_words = words.clone();
                 map.set_pre_access(move |ctx: &mut Observation, info| {
                     ctx.pre = Some((info.stored_before, info.index.linear(), info.mapped_as(PHYSICAL).unwrap_or(u32::MAX)));
-                    words.at(ctx.selected as usize).write(55);
+                    pre_words.at(ctx.selected as usize).write(55);
                 })
                 .unwrap();
                 words.on_write(|ctx: &mut Observation, _old: u32, info| ctx.write = Some((info.stored_before, info.stored_after)));

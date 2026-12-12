@@ -267,10 +267,10 @@ pub struct Fields<Ctx: 'static = ()> {
 }
 
 impl<Ctx: 'static> Fields<Ctx> {
-    pub fn new(map: &mut RegisterMap<Ctx>) -> Result<Self, register_framework::Error> {
+    pub fn new(map: &mut RegisterMap<Ctx>, instance: Option<u32>) -> Result<Self, register_framework::Error> {
         Ok(Self {
-            table: map.create_reg::<u32, 1>(RegDesc::new("TABLE", 0, 32).array(&[4], &[4]), None)?,
-            plain: map.create_reg::<u32, 0>(RegDesc::new("PLAIN", 32, 32), None)?,
+            table: map.create_reg::<u32, 1>(RegDesc::new("TABLE", 0, 32).array(&[4], &[4]), instance)?,
+            plain: map.create_reg::<u32, 0>(RegDesc::new("PLAIN", 32, 32), instance)?,
         })
     }
 

@@ -63,10 +63,11 @@ fn legacy(finish: bool) -> (RegisterMap<Legacy>, R<Legacy>) {
     let mut map = RegisterMap::<Legacy>::new(0x100, "LEGACY").unwrap();
     let regs = R::new(&mut map, None).unwrap();
     map.apply_layout(&address_space("ROOT").map(&view("R", 0x100).map_entity(&regs, 0, 0), 0, 0)).unwrap();
-    let array = regs.array;
+    let array = regs.array.clone();
+    let captured = array.clone();
     array.on_write(move |ctx: &mut Legacy, _old: u32, info| {
         ctx.events.push(Seen::new(info));
-        let element = array.at_element(info.index.linear() as usize);
+        let element = captured.at_element(info.index.linear() as usize);
         element.write(element.read() + 1);
     });
     array
@@ -267,7 +268,8 @@ struct Fixed {
 #[test]
 fn bindings_are_fixed_at_finish_and_their_state_stays_live() {
     let (map, regs) = device("FIXED", true, |map, regs| {
-        let value = regs.value;
+        let value = regs.value.clone();
+        let pre_value = value.clone();
         map.try_set_pre_access(move |ctx: &mut Fixed, info| {
             if ctx.reject {
                 return Err(Error::new(ErrorKind::Callback, "reject").with_result(RegMemTxResult::Ignored));
@@ -275,7 +277,7 @@ fn bindings_are_fixed_at_finish_and_their_state_stays_live() {
             if ctx.pre_enabled {
                 ctx.pre += 1;
                 ctx.info_ok &= info.stored_before == 5;
-                value.write(10);
+                pre_value.write(10);
             }
             Ok(())
         })?;
@@ -286,12 +288,13 @@ fn bindings_are_fixed_at_finish_and_their_state_stays_live() {
             ctx.writes += 1;
             ctx.info_ok &= old == 11 && info.stored_before == 11 && info.stored_after == 12;
         });
+        let read_value = value.clone();
         value
             .try_on_read(move |ctx: &mut Fixed, candidate: u32, _info| {
                 if ctx.observe_read {
                     ctx.reads += 1;
                     ctx.info_ok &= candidate == 12;
-                    value.write(42);
+                    read_value.write(42);
                 }
                 Ok(None)
             })
@@ -379,7 +382,7 @@ fn with_fields(
     make: impl FnOnce(&mut RegisterMap<Mapping>, &Fields<Mapping>) -> Result<(), Error>,
 ) -> Result<(RegisterMap<Mapping>, common::Fields<Mapping>), Error> {
     let mut map = RegisterMap::<Mapping>::new(SIZE, name)?;
-    let regs = Fields::new(&mut map)?;
+    let regs = Fields::new(&mut map, None)?;
     map.apply_layout(&fields_layout(&regs))?;
     regs.install(&mut map)?;
     common::bind_fields!(&mut map, shift);

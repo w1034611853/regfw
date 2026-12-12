@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use register_framework::{
-    address_space, at, entity, reg_device, reg_entity, repeat, space, view, Access, Error, ReadMode, RegDesc,
+    address_space, at, reg_device, reg_entity, repeat, space, view, Access, Error, ReadMode, RegDesc,
     RegMemTxResult, RegScope, RegisterBank, RegisterMap, SnapshotKind, TransactionPolicy, VersionedSnapshot, WideValue,
     WriteMode, SNAPSHOT_FORMAT_VERSION,
 };
@@ -95,7 +95,7 @@ fn device() -> Result<(Bank, Rc<Counters>), Error> {
         }
     }
     let mut bank: Bank = RegisterBank::build(space().name("DEV"), DeviceRegs::<()>::create)?;
-    let cmd = bank.regs().core.CMD;
+    let cmd = bank.regs().core.CMD.clone();
     cmd.on_read({
         let counters = Rc::clone(&counters);
         move |_: &mut (), _: WideValue<512>, info| -> Option<WideValue<512>> {
@@ -105,6 +105,7 @@ fn device() -> Result<(Bank, Rc<Counters>), Error> {
     });
     cmd.on_write({
         let counters = Rc::clone(&counters);
+        let cmd = cmd.clone();
         move |_: &mut (), _: WideValue<512>, info| {
             let index = info.index.get() as usize;
             counters.writes.set(counters.writes.get() + 1);
@@ -248,7 +249,7 @@ fn transaction_policies() {
         let policy = Rc::new(Policy::default());
         let mut bank: Bank = RegisterBank::build(space().name("DEV"), DeviceRegs::<()>::create)?;
         let core = &bank.regs().core;
-        for register in [core.HI, core.LO, core.LH, core.LL, core.T64] {
+        for register in [&core.HI, &core.LO, &core.LH, &core.LL, &core.T64] {
             let policy = Rc::clone(&policy);
             register.on_read(move |_: &mut (), _: u64, _| -> Option<u64> {
                 if incoming {
@@ -261,7 +262,7 @@ fn transaction_policies() {
             });
         }
         if incoming {
-            for register in [core.HI, core.LO, core.T64] {
+            for register in [&core.HI, &core.LO, &core.T64] {
                 let (completed, written) = (Rc::clone(&policy), Rc::clone(&policy));
                 register.on_read_complete(move |_: &mut (), _: u64, _| {
                     completed.completed.set(completed.completed.get() + 1)
@@ -747,11 +748,8 @@ fn snapshot_ids_are_unique_and_ordered() {
     }
     let mut map = RegisterMap::<()>::new(0x100, "TWINNED").unwrap();
     TwinnedRegs::<()>::build(&mut map, RegScope::root()).unwrap();
-    map.finish().unwrap();
     let duplicate = "snapshot: duplicate/empty snapshot id or order";
-    assert_eq!(map.dump_state_versioned().unwrap_err().to_string(), duplicate);
-    assert_eq!(map.dump_state_compact().unwrap_err().to_string(), duplicate);
-    assert_eq!(map.snapshot_schema().unwrap_err().to_string(), duplicate);
+    assert_eq!(map.finish().unwrap_err().to_string(), duplicate);
 }
 
 #[test]

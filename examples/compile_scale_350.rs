@@ -14,7 +14,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use register_framework::{
-    address_space, at, easy_regs, entity, reg_device, reg_entity, view, Access, Error, RegMemTxResult, RegisterBank,
+    address_space, at, easy_regs, reg_device, reg_entity, view, Access, Error, RegMemTxResult, RegisterBank,
     RegisterSpaceSpec, TransactionPolicy, WideValue,
 };
 

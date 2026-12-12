@@ -1,0 +1,104 @@
+use register_framework::{at, reg_entity, RegScope, RegisterMap};
+
+reg_entity! {
+    pub struct Flat350<Ctx: 'static = ()> {
+        pub r0: u32 = at(0); pub r1: u32 = at(4); pub r2: u32 = at(8); pub r3: u32 = at(12);
+        pub r4: u32 = at(16); pub r5: u32 = at(20); pub r6: u32 = at(24); pub r7: u32 = at(28);
+        pub r8: u32 = at(32); pub r9: u32 = at(36); pub r10: u32 = at(40); pub r11: u32 = at(44);
+        pub r12: u32 = at(48); pub r13: u32 = at(52); pub r14: u32 = at(56); pub r15: u32 = at(60);
+        pub r16: u32 = at(64); pub r17: u32 = at(68); pub r18: u32 = at(72); pub r19: u32 = at(76);
+        pub r20: u32 = at(80); pub r21: u32 = at(84); pub r22: u32 = at(88); pub r23: u32 = at(92);
+        pub r24: u32 = at(96); pub r25: u32 = at(100); pub r26: u32 = at(104); pub r27: u32 = at(108);
+        pub r28: u32 = at(112); pub r29: u32 = at(116); pub r30: u32 = at(120); pub r31: u32 = at(124);
+        pub r32: u32 = at(128); pub r33: u32 = at(132); pub r34: u32 = at(136); pub r35: u32 = at(140);
+        pub r36: u32 = at(144); pub r37: u32 = at(148); pub r38: u32 = at(152); pub r39: u32 = at(156);
+        pub r40: u32 = at(160); pub r41: u32 = at(164); pub r42: u32 = at(168); pub r43: u32 = at(172);
+        pub r44: u32 = at(176); pub r45: u32 = at(180); pub r46: u32 = at(184); pub r47: u32 = at(188);
+        pub r48: u32 = at(192); pub r49: u32 = at(196); pub r50: u32 = at(200); pub r51: u32 = at(204);
+        pub r52: u32 = at(208); pub r53: u32 = at(212); pub r54: u32 = at(216); pub r55: u32 = at(220);
+        pub r56: u32 = at(224); pub r57: u32 = at(228); pub r58: u32 = at(232); pub r59: u32 = at(236);
+        pub r60: u32 = at(240); pub r61: u32 = at(244); pub r62: u32 = at(248); pub r63: u32 = at(252);
+        pub r64: u32 = at(256); pub r65: u32 = at(260); pub r66: u32 = at(264); pub r67: u32 = at(268);
+        pub r68: u32 = at(272); pub r69: u32 = at(276); pub r70: u32 = at(280); pub r71: u32 = at(284);
+        pub r72: u32 = at(288); pub r73: u32 = at(292); pub r74: u32 = at(296); pub r75: u32 = at(300);
+        pub r76: u32 = at(304); pub r77: u32 = at(308); pub r78: u32 = at(312); pub r79: u32 = at(316);
+        pub r80: u32 = at(320); pub r81: u32 = at(324); pub r82: u32 = at(328); pub r83: u32 = at(332);
+        pub r84: u32 = at(336); pub r85: u32 = at(340); pub r86: u32 = at(344); pub r87: u32 = at(348);
+        pub r88: u32 = at(352); pub r89: u32 = at(356); pub r90: u32 = at(360); pub r91: u32 = at(364);
+        pub r92: u32 = at(368); pub r93: u32 = at(372); pub r94: u32 = at(376); pub r95: u32 = at(380);
+        pub r96: u32 = at(384); pub r97: u32 = at(388); pub r98: u32 = at(392); pub r99: u32 = at(396);
+        pub r100: u32 = at(400); pub r101: u32 = at(404); pub r102: u32 = at(408); pub r103: u32 = at(412);
+        pub r104: u32 = at(416); pub r105: u32 = at(420); pub r106: u32 = at(424); pub r107: u32 = at(428);
+        pub r108: u32 = at(432); pub r109: u32 = at(436); pub r110: u32 = at(440); pub r111: u32 = at(444);
+        pub r112: u32 = at(448); pub r113: u32 = at(452); pub r114: u32 = at(456); pub r115: u32 = at(460);
+        pub r116: u32 = at(464); pub r117: u32 = at(468); pub r118: u32 = at(472); pub r119: u32 = at(476);
+        pub r120: u32 = at(480); pub r121: u32 = at(484); pub r122: u32 = at(488); pub r123: u32 = at(492);
+        pub r124: u32 = at(496); pub r125: u32 = at(500); pub r126: u32 = at(504); pub r127: u32 = at(508);
+        pub r128: u32 = at(512); pub r129: u32 = at(516); pub r130: u32 = at(520); pub r131: u32 = at(524);
+        pub r132: u32 = at(528); pub r133: u32 = at(532); pub r134: u32 = at(536); pub r135: u32 = at(540);
+        pub r136: u32 = at(544); pub r137: u32 = at(548); pub r138: u32 = at(552); pub r139: u32 = at(556);
+        pub r140: u32 = at(560); pub r141: u32 = at(564); pub r142: u32 = at(568); pub r143: u32 = at(572);
+        pub r144: u32 = at(576); pub r145: u32 = at(580); pub r146: u32 = at(584); pub r147: u32 = at(588);
+        pub r148: u32 = at(592); pub r149: u32 = at(596); pub r150: u32 = at(600); pub r151: u32 = at(604);
+        pub r152: u32 = at(608); pub r153: u32 = at(612); pub r154: u32 = at(616); pub r155: u32 = at(620);
+        pub r156: u32 = at(624); pub r157: u32 = at(628); pub r158: u32 = at(632); pub r159: u32 = at(636);
+        pub r160: u32 = at(640); pub r161: u32 = at(644); pub r162: u32 = at(648); pub r163: u32 = at(652);
+        pub r164: u32 = at(656); pub r165: u32 = at(660); pub r166: u32 = at(664); pub r167: u32 = at(668);
+        pub r168: u32 = at(672); pub r169: u32 = at(676); pub r170: u32 = at(680); pub r171: u32 = at(684);
+        pub r172: u32 = at(688); pub r173: u32 = at(692); pub r174: u32 = at(696); pub r175: u32 = at(700);
+        pub r176: u32 = at(704); pub r177: u32 = at(708); pub r178: u32 = at(712); pub r179: u32 = at(716);
+        pub r180: u32 = at(720); pub r181: u32 = at(724); pub r182: u32 = at(728); pub r183: u32 = at(732);
+        pub r184: u32 = at(736); pub r185: u32 = at(740); pub r186: u32 = at(744); pub r187: u32 = at(748);
+        pub r188: u32 = at(752); pub r189: u32 = at(756); pub r190: u32 = at(760); pub r191: u32 = at(764);
+        pub r192: u32 = at(768); pub r193: u32 = at(772); pub r194: u32 = at(776); pub r195: u32 = at(780);
+        pub r196: u32 = at(784); pub r197: u32 = at(788); pub r198: u32 = at(792); pub r199: u32 = at(796);
+        pub r200: u32 = at(800); pub r201: u32 = at(804); pub r202: u32 = at(808); pub r203: u32 = at(812);
+        pub r204: u32 = at(816); pub r205: u32 = at(820); pub r206: u32 = at(824); pub r207: u32 = at(828);
+        pub r208: u32 = at(832); pub r209: u32 = at(836); pub r210: u32 = at(840); pub r211: u32 = at(844);
+        pub r212: u32 = at(848); pub r213: u32 = at(852); pub r214: u32 = at(856); pub r215: u32 = at(860);
+        pub r216: u32 = at(864); pub r217: u32 = at(868); pub r218: u32 = at(872); pub r219: u32 = at(876);
+        pub r220: u32 = at(880); pub r221: u32 = at(884); pub r222: u32 = at(888); pub r223: u32 = at(892);
+        pub r224: u32 = at(896); pub r225: u32 = at(900); pub r226: u32 = at(904); pub r227: u32 = at(908);
+        pub r228: u32 = at(912); pub r229: u32 = at(916); pub r230: u32 = at(920); pub r231: u32 = at(924);
+        pub r232: u32 = at(928); pub r233: u32 = at(932); pub r234: u32 = at(936); pub r235: u32 = at(940);
+        pub r236: u32 = at(944); pub r237: u32 = at(948); pub r238: u32 = at(952); pub r239: u32 = at(956);
+        pub r240: u32 = at(960); pub r241: u32 = at(964); pub r242: u32 = at(968); pub r243: u32 = at(972);
+        pub r244: u32 = at(976); pub r245: u32 = at(980); pub r246: u32 = at(984); pub r247: u32 = at(988);
+        pub r248: u32 = at(992); pub r249: u32 = at(996); pub r250: u32 = at(1000); pub r251: u32 = at(1004);
+        pub r252: u32 = at(1008); pub r253: u32 = at(1012); pub r254: u32 = at(1016); pub r255: u32 = at(1020);
+        pub r256: u32 = at(1024); pub r257: u32 = at(1028); pub r258: u32 = at(1032); pub r259: u32 = at(1036);
+        pub r260: u32 = at(1040); pub r261: u32 = at(1044); pub r262: u32 = at(1048); pub r263: u32 = at(1052);
+        pub r264: u32 = at(1056); pub r265: u32 = at(1060); pub r266: u32 = at(1064); pub r267: u32 = at(1068);
+        pub r268: u32 = at(1072); pub r269: u32 = at(1076); pub r270: u32 = at(1080); pub r271: u32 = at(1084);
+        pub r272: u32 = at(1088); pub r273: u32 = at(1092); pub r274: u32 = at(1096); pub r275: u32 = at(1100);
+        pub r276: u32 = at(1104); pub r277: u32 = at(1108); pub r278: u32 = at(1112); pub r279: u32 = at(1116);
+        pub r280: u32 = at(1120); pub r281: u32 = at(1124); pub r282: u32 = at(1128); pub r283: u32 = at(1132);
+        pub r284: u32 = at(1136); pub r285: u32 = at(1140); pub r286: u32 = at(1144); pub r287: u32 = at(1148);
+        pub r288: u32 = at(1152); pub r289: u32 = at(1156); pub r290: u32 = at(1160); pub r291: u32 = at(1164);
+        pub r292: u32 = at(1168); pub r293: u32 = at(1172); pub r294: u32 = at(1176); pub r295: u32 = at(1180);
+        pub r296: u32 = at(1184); pub r297: u32 = at(1188); pub r298: u32 = at(1192); pub r299: u32 = at(1196);
+        pub r300: u32 = at(1200); pub r301: u32 = at(1204); pub r302: u32 = at(1208); pub r303: u32 = at(1212);
+        pub r304: u32 = at(1216); pub r305: u32 = at(1220); pub r306: u32 = at(1224); pub r307: u32 = at(1228);
+        pub r308: u32 = at(1232); pub r309: u32 = at(1236); pub r310: u32 = at(1240); pub r311: u32 = at(1244);
+        pub r312: u32 = at(1248); pub r313: u32 = at(1252); pub r314: u32 = at(1256); pub r315: u32 = at(1260);
+        pub r316: u32 = at(1264); pub r317: u32 = at(1268); pub r318: u32 = at(1272); pub r319: u32 = at(1276);
+        pub r320: u32 = at(1280); pub r321: u32 = at(1284); pub r322: u32 = at(1288); pub r323: u32 = at(1292);
+        pub r324: u32 = at(1296); pub r325: u32 = at(1300); pub r326: u32 = at(1304); pub r327: u32 = at(1308);
+        pub r328: u32 = at(1312); pub r329: u32 = at(1316); pub r330: u32 = at(1320); pub r331: u32 = at(1324);
+        pub r332: u32 = at(1328); pub r333: u32 = at(1332); pub r334: u32 = at(1336); pub r335: u32 = at(1340);
+        pub r336: u32 = at(1344); pub r337: u32 = at(1348); pub r338: u32 = at(1352); pub r339: u32 = at(1356);
+        pub r340: u32 = at(1360); pub r341: u32 = at(1364); pub r342: u32 = at(1368); pub r343: u32 = at(1372);
+        pub r344: u32 = at(1376); pub r345: u32 = at(1380); pub r346: u32 = at(1384); pub r347: u32 = at(1388);
+        pub r348: u32 = at(1392); pub r349: u32 = at(1396);
+    }
+}
+
+#[test]
+fn flat_350_registers_compile_and_run() {
+    let mut map = RegisterMap::<()>::new(2048, "FLAT").unwrap();
+    let regs = Flat350::<()>::build(&mut map, RegScope::root()).unwrap();
+    map.finish().unwrap();
+    assert_eq!(map.entity_count(), 350);
+    regs.r349.write(0x1234_5678);
+    assert_eq!(map.read(1396), 0x1234_5678);
+}

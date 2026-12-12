@@ -6,9 +6,25 @@
 //! including enabled logging, takes the generic path and assembles full
 //! access info.
 
+use std::cell::Cell;
 use std::ptr;
 
-use crate::access_info::{MappedAccessFrame, RegAccessInfo, ScalarAccessFrame};
+struct DispatchGuard<'a>(&'a Cell<u32>);
+
+impl<'a> DispatchGuard<'a> {
+    fn new(depth: &'a Cell<u32>) -> Self {
+        depth.set(depth.get() + 1);
+        Self(depth)
+    }
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+use crate::access_info::{AccessScratch, MappedAccessFrame, RegAccessInfo, ScalarAccessFrame};
 use crate::behavior::Access;
 use crate::behavior::{apply_mixed_read, apply_mixed_write, apply_scalar_read, apply_scalar_write};
 use crate::callback::CtxPtr;
@@ -28,6 +44,23 @@ pub(crate) fn size_bit(size: u8) -> u8 {
         4 => 4,
         8 => 8,
         _ => 0,
+    }
+}
+
+pub(crate) fn validate_geometry(
+    widths: RegisterAccessWidthPolicy,
+    value_bytes: u32,
+    offset: u32,
+    size: u8,
+) -> Result<(), Failure> {
+    let valid = widths.allows(size)
+        && offset <= value_bytes
+        && u32::from(size) <= value_bytes - offset
+        && (widths.alignment != RegisterAlignment::RegisterBase || offset == 0);
+    if valid {
+        Ok(())
+    } else {
+        Err(Failure::new(ErrorKind::Unsupported, "register width/alignment denied"))
     }
 }
 
@@ -76,7 +109,7 @@ pub(crate) struct Resolution<'m> {
 /// custom behavior of the register decides.
 #[inline(always)]
 fn write_value(node: &EntityState, ctx: CtxPtr, old: RegData, input: RegData, mask: RegData) -> RegData {
-    match (&node.custom, &node.rules) {
+    match (node.custom(), &node.rules) {
         (Some(custom), _) => {
             // SAFETY: the adapter was registered with this thunk and ctx type.
             let result = unsafe { (custom.write.call)(custom.write.get(), ctx, old, input, mask) };
@@ -91,7 +124,7 @@ fn write_value(node: &EntityState, ctx: CtxPtr, old: RegData, input: RegData, ma
 /// behavior may change `stored`.
 #[inline(always)]
 fn read_value(node: &EntityState, ctx: CtxPtr, stored: &mut RegData, mask: RegData) -> RegData {
-    match (&node.custom, &node.rules) {
+    match (node.custom(), &node.rules) {
         (Some(custom), _) => {
             // SAFETY: as `write_value`.
             unsafe { (custom.read.call)(custom.read.get(), ctx, stored, mask) }
@@ -108,6 +141,10 @@ fn read_value(node: &EntityState, ctx: CtxPtr, stored: &mut RegData, mask: RegDa
 impl MapCore {
     #[inline(always)]
     pub(crate) fn mmio_write(&self, ctx: CtxPtr, address: u64, value: RegData, size: u8) -> RegMmioWriteResult {
+        let _dispatch = DispatchGuard::new(&self.dispatch_depth);
+        if size_bit(size) == 0 {
+            return RegMmioWriteResult { result: RegMemTxResult::Unsupported };
+        }
         if size < 8 && size_bit(size) != 0 && (value >> (size * 8)) != 0 && self.log_enabled(LOG_WARN) {
             self.warn_truncated_write(address, value, size);
         }
@@ -119,6 +156,10 @@ impl MapCore {
 
     #[inline(always)]
     pub(crate) fn mmio_read(&self, ctx: CtxPtr, address: u64, size: u8) -> RegMmioReadResult {
+        let _dispatch = DispatchGuard::new(&self.dispatch_depth);
+        if size_bit(size) == 0 {
+            return RegMmioReadResult { value: 0, result: RegMemTxResult::Unsupported };
+        }
         match self.fast::<false>(ctx, address, 0, size) {
             Fast::Done(value, result) => RegMmioReadResult { value, result },
             Fast::Slow(selected) => self.read_slow(ctx, address, size, selected),
@@ -129,6 +170,7 @@ impl MapCore {
     /// whole-register access of 1, 2 or 4 bytes at a word-aligned address.
     #[inline(always)]
     fn fast<const WRITE: bool>(&self, ctx: CtxPtr, address: u64, value: RegData, size: u8) -> Fast {
+        let value = value & low_mask(u32::from(size) * 8);
         // Anything but a word-aligned 1, 2 or 4 byte access is validated by
         // the generic path, which reports alignment before it decodes.
         if !self.finalized || address & 3 != 0 || (size == 8 && address & 7 != 0) {
@@ -199,6 +241,9 @@ impl MapCore {
         if !self.logger.is_null() && self.access_log_level(node) != LOG_OFF {
             return None;
         }
+        if WRITE && node.plain_ro() {
+            return Some((0, RegMemTxResult::Ignored));
+        }
         let observed = if WRITE {
             node.has_on_write()
         } else {
@@ -217,7 +262,7 @@ impl MapCore {
     fn plain_scalar<const WRITE: bool>(&self, node: &EntityState, value: RegData, linear: u32) -> (RegData, RegMemTxResult) {
         let before = node.read_scalar(linear);
         if WRITE {
-            if node.builtin == Access::Ro && node.custom.is_none() {
+            if node.builtin == Access::Ro && node.custom().is_none() {
                 return (0, RegMemTxResult::Ignored);
             }
             node.write_scalar(linear, apply_scalar_write(node.builtin, before, value, node.writable_mask));
@@ -250,7 +295,7 @@ impl MapCore {
                 let name = node.display_element_name(linear);
                 frame.with_info(|info| self.emit(level, "Write", &name, Some(info), frame.after, "", ""));
             }
-            if let Some(callback) = &node.on_write {
+            if let Some(callback) = &node.callbacks().on_write {
                 if callback.from_frame(ctx, frame.before, frame).is_err() {
                     self.log_frame_error("on_write", node, frame, None);
                 }
@@ -264,7 +309,7 @@ impl MapCore {
         }
         frame.after = stored;
         let mut source_ok = true;
-        if let Some(callback) = &node.read {
+        if let Some(callback) = &node.callbacks().read {
             match callback.from_frame(ctx, returned, frame) {
                 Ok(value) => returned = value & node.value_mask(),
                 Err(_) => {
@@ -279,7 +324,7 @@ impl MapCore {
             frame.with_info(|info| self.emit(level, "Read", &name, Some(info), returned, "", ""));
         }
         if source_ok {
-            if let Some(callback) = &node.on_read_complete {
+            if let Some(callback) = &node.callbacks().on_read_complete {
                 if callback.from_frame(ctx, returned, frame).is_err() {
                     self.log_frame_error("on_read_complete", node, frame, None);
                 }
@@ -398,6 +443,9 @@ impl MapCore {
             + target.access.linear;
         let plan = node.single_index.as_ref();
         let allowed = if WRITE { policy.allow_write } else { policy.allow_read };
+        if WRITE && allowed && node.plain_ro() {
+            return Fast::Done(0, RegMemTxResult::Ignored);
+        }
         let hooks = self.pre_access.is_some() || bound.pre_access.is_some();
         let observed = if WRITE {
             node.has_on_write()
@@ -429,8 +477,7 @@ impl MapCore {
             policy,
             instance: instance.or(bound.instance),
             used,
-            index_scratch: self.index_scratch(),
-            mapped_scratch: self.mapped_scratch(),
+            scratch: std::cell::UnsafeCell::new(AccessScratch::new()),
         };
         let mut frame = ScalarAccessFrame::new(
             bound,
@@ -549,15 +596,16 @@ impl MapCore {
 
 impl MapCore {
     /// Decodes an access and resolves its alias route and identity.
-    fn resolve(
-        &self,
+    fn resolve<'m>(
+        &'m self,
         ctx: CtxPtr,
         address: u64,
         size: u8,
         kind: RegTransactionKind,
         value: RegData,
         selected: AliasEntry,
-    ) -> Result<Resolution<'_>, Failure> {
+        scratch: &'m mut AccessScratch,
+    ) -> Result<Resolution<'m>, Failure> {
         if size_bit(size) == 0 || address & (size as u64 - 1) != 0 {
             return Err(Failure::new(ErrorKind::Unsupported, "invalid/unaligned access"));
         }
@@ -577,21 +625,22 @@ impl MapCore {
         } else {
             selected
         };
-        self.resolve_plan(ctx, address, size, kind, value, selected)
+        self.resolve_plan(ctx, address, size, kind, value, selected, scratch)
     }
 
-    fn resolve_plan(
-        &self,
+    fn resolve_plan<'m>(
+        &'m self,
         ctx: CtxPtr,
         address: u64,
         size: u8,
         kind: RegTransactionKind,
         value: RegData,
         source: AliasEntry,
-    ) -> Result<Resolution<'_>, Failure> {
+        scratch: &'m mut AccessScratch,
+    ) -> Result<Resolution<'m>, Failure> {
         let mut lane = address & 3;
         if lane >= source.available || size as u64 > source.available - lane {
-            return Err(Failure::new(ErrorKind::Decode, "access crosses selected view target"));
+            return Err(Failure::new(ErrorKind::Unsupported, "access crosses selected view target"));
         }
         let alias_address = source.target + lane;
         let mut target = source;
@@ -625,7 +674,7 @@ impl MapCore {
                     }
                     lane = bus & 3;
                     if lane >= redirected.available || size as u64 > redirected.available - lane {
-                        return Err(Failure::new(ErrorKind::Decode, "access crosses selected view target"));
+                        return Err(Failure::new(ErrorKind::Unsupported, "access crosses selected view target"));
                     }
                     if route.is_direct() {
                         route = redirected.route;
@@ -687,8 +736,8 @@ impl MapCore {
         info.source_instance = instance.or(target.instance);
         info.is_alias = used;
         info.identity = identity;
-        info.index_fields.borrow(self.index_scratch());
-        info.mapped_fields.borrow(self.mapped_scratch());
+        info.index_fields.borrow(&mut scratch.index);
+        info.mapped_fields.borrow(&mut scratch.mapped);
         Ok(Resolution {
             policy,
             pre_access: target.pre_access,
@@ -700,22 +749,7 @@ impl MapCore {
 
     /// Checks the access against the widths and alignment the register allows.
     fn validate_access(&self, r: &Resolution<'_>) -> Result<(), Failure> {
-        let (node, info) = (r.node, &r.info);
-        // The top 8-byte word of a register may extend past its value; the
-        // padding reads as zero and no write changes it.
-        let (offset, size, bytes) = (
-            usize::from(info.internal_byte_offset),
-            usize::from(info.size),
-            node.value_bytes as usize,
-        );
-        let padded = size == 8 && offset % 8 == 0 && offset + size <= word_end(u32::from(node.value_bytes)) as usize;
-        if !node.widths.allows(info.size)
-            || (offset + size > bytes && !padded)
-            || (node.widths.alignment == RegisterAlignment::RegisterBase && info.internal_byte_offset != 0)
-        {
-            return Err(Failure::new(ErrorKind::Unsupported, "register width/alignment denied"));
-        }
-        Ok(())
+        validate_geometry(r.node.widths, r.node.value_bytes, u32::from(r.info.internal_byte_offset), r.info.size)
     }
 
     /// Maps the requested element through the access groups of the register.
@@ -812,25 +846,24 @@ impl MapCore {
     /// inward. False when a hook fails or a required hook is unbound.
     fn run_pre<I, U>(&self, chain: Option<u32>, mut invoke: I, mut unbound: U) -> bool
     where
-        I: FnMut(&crate::callback::PreAccessCallback, &str) -> bool,
+        I: FnMut(&crate::callback::PreAccessCallback, &str, &str) -> bool,
         U: FnMut(&str),
     {
         if let Some(hook) = &self.pre_access {
-            if !invoke(hook, "pre_access") {
+            if !invoke(hook, "pre_access", "") {
                 return false;
             }
         }
         for &(slot, ref view) in chain.iter().flat_map(|chain| self.pre_chains[*chain as usize].steps.iter()) {
             let slot = &self.pre_slots[slot as usize];
-            let phase = format!("view pre_access {} @ {view}", slot.name);
             match &slot.callback {
                 Some(hook) => {
-                    if !invoke(hook, &phase) {
+                    if !invoke(hook, slot.name, view) {
                         return false;
                     }
                 }
                 None => {
-                    unbound(&phase);
+                    unbound(&format!("view pre_access {} @ {view}", slot.name));
                     return false;
                 }
             }
@@ -843,10 +876,11 @@ impl MapCore {
         let node = r.node;
         self.run_pre(
             r.pre_access,
-            |hook, phase| match unsafe { (hook.call)(hook.get(), ctx, &r.info) } {
+            |hook, name, view| match unsafe { (hook.call)(hook.get(), ctx, &r.info) } {
                 Err(error) => {
                     let failure = Failure::from_error(error);
-                    self.log_error(phase, &node.name, Some(&r.info), Some(&failure));
+                    let phase = if view.is_empty() { name.to_owned() } else { format!("view pre_access {name} @ {view}") };
+                    self.log_error(&phase, &node.name, Some(&r.info), Some(&failure));
                     false
                 }
                 Ok(()) => true,
@@ -859,11 +893,12 @@ impl MapCore {
     fn pre_frame(&self, ctx: CtxPtr, node: &EntityState, chain: Option<u32>, frame: &ScalarAccessFrame<'_>) -> bool {
         self.run_pre(
             chain,
-            |hook, phase| {
+            |hook, name, view| {
                 frame.with_info(|info| match unsafe { (hook.call)(hook.get(), ctx, info) } {
                     Err(error) => {
                         let failure = Failure::from_error(error);
-                        self.log_error(phase, &node.name, Some(info), Some(&failure));
+                        let phase = if view.is_empty() { name.to_owned() } else { format!("view pre_access {name} @ {view}") };
+                        self.log_error(&phase, &node.name, Some(info), Some(&failure));
                         false
                     }
                     Ok(()) => true,
@@ -886,7 +921,8 @@ impl MapCore {
     fn read_slow(&self, ctx: CtxPtr, address: u64, size: u8, selected: AliasEntry) -> RegMmioReadResult {
         let kind = RegTransactionKind::Read;
         let invalid = invalid_read(size);
-        let mut r = match self.resolve(ctx, address, size, kind, 0, selected) {
+        let mut scratch = AccessScratch::new();
+        let mut r = match self.resolve(ctx, address, size, kind, 0, selected, &mut scratch) {
             Ok(resolution) => resolution,
             Err(failure) => {
                 return RegMmioReadResult {
@@ -922,7 +958,7 @@ impl MapCore {
         let before = node.read_scalar(index);
         let mut after = before;
         let mut returned = read_value(node, ctx, &mut after, r.info.bus_mask) & node.value_mask();
-        let touched = node.custom.is_some() || after != before;
+        let touched = node.custom().is_some() || after != before;
         if touched {
             node.write_scalar(index, after & node.value_mask());
         }
@@ -933,7 +969,7 @@ impl MapCore {
             node.read_scalar(index)
         };
         let mut source_ok = true;
-        if let Some(callback) = &node.read {
+        if let Some(callback) = &node.callbacks().read {
             match callback.call_full(ctx, returned, &r.info) {
                 Ok(value) => returned = value & node.value_mask(),
                 Err(error) => {
@@ -948,7 +984,7 @@ impl MapCore {
         self.access_log(&r, lane, "");
         // A failed `on_read` suppresses the completion event.
         if source_ok {
-            if let Some(callback) = &node.on_read_complete {
+            if let Some(callback) = &node.callbacks().on_read_complete {
                 if let Err(error) = callback.call_full(ctx, returned, &r.info) {
                     let failure = Failure::from_error(error);
                     self.log_error("on_read_complete", &node.name, Some(&r.info), Some(&failure));
@@ -967,7 +1003,8 @@ impl MapCore {
     #[inline(never)]
     fn write_slow(&self, ctx: CtxPtr, address: u64, value: RegData, size: u8, selected: AliasEntry) -> RegMmioWriteResult {
         let kind = RegTransactionKind::Write;
-        let mut r = match self.resolve(ctx, address, size, kind, value, selected) {
+        let mut scratch = AccessScratch::new();
+        let mut r = match self.resolve(ctx, address, size, kind, value, selected, &mut scratch) {
             Ok(resolution) => resolution,
             Err(failure) => {
                 return RegMmioWriteResult {
@@ -983,7 +1020,7 @@ impl MapCore {
             };
         }
         // A built-in read-only register ignores writes before its hooks run.
-        if node.custom.is_none() && node.builtin == Access::Ro {
+        if node.plain_ro() {
             if let Err(failure) = self.validate_access(&r) {
                 return RegMmioWriteResult {
                     result: self.request_error(kind, address, value, size, &failure),
@@ -1016,7 +1053,7 @@ impl MapCore {
         r.info.stored_before = old;
         r.info.stored_after = node.read_scalar(index);
         self.access_log(&r, r.info.stored_after, "");
-        if let Some(callback) = &node.on_write {
+        if let Some(callback) = &node.callbacks().on_write {
             if let Err(error) = callback.call_full(ctx, old, &r.info) {
                 let failure = Failure::from_error(error);
                 self.log_error("on_write", &node.name, Some(&r.info), Some(&failure));

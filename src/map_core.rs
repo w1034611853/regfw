@@ -1,23 +1,23 @@
 //! Map core and the public map and bank (C++ `runtime.hpp`,
 //! `runtime/lifecycle.cpp`, `storage.cpp`, `handles.cpp`, `bindings.cpp`).
 //!
-//! `MapCore` is not generic and never moves: `RegisterMap` owns it in a `Box`.
-//! Typed entry points erase their device context to a raw pointer and call
-//! into it, so the engine is compiled once, not once per device type.
+//! `MapCore` is not generic and has a stable address: `RegisterMap` owns its
+//! only strong `Rc`, while typed handles hold `Weak`. Typed entry points erase
+//! their device context to a raw pointer, so the engine is compiled once.
 
-use std::cell::UnsafeCell;
+use std::any::TypeId;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ptr;
-use std::rc::Rc;
-use std::any::TypeId;
+use std::rc::{Rc, Weak};
 
-use crate::access_info::{AccessScratch, FieldArray, RegAccessInfo};
+use crate::access_info::RegAccessInfo;
 use crate::callback::{
-    condition_callback, coordinate_resolver_callback, identity_resolver_callback, index_resolver_callback, pre_access_callback, try_pre_access_callback,
+    condition_callback, coordinate_resolver_callback, identity_resolver_callback, index_resolver_callback, pre_access_callback, static_condition_callback, try_pre_access_callback,
     CtxPtr, ConditionCallback, IdentityResolverCallback, IndexResolverCallback, PreAccessCallback,
 };
-use crate::decoder::{entity_mut, AliasEntry, FormulaDecoder, Rules};
+use crate::decoder::{entity, AliasEntry, FormulaDecoder, Rules};
 use crate::access_info::MappedIndexSite;
 use crate::dsl::{join_name, EntityDesc, FieldDesc, RegScope};
 use crate::entity::{
@@ -94,8 +94,8 @@ impl IdentityWindow {
                 return None;
             }
             let inner = address.checked_sub(self.base + id * self.stride)?;
-            (inner >= self.region_offset && size as u64 <= self.region_offset + self.region_size - inner)
-                .then_some((id as u32, inner))
+            let offset = inner.checked_sub(self.region_offset)?;
+            (offset <= self.region_size && size <= self.region_size - offset).then_some((id as u32, inner))
         };
         hint.and_then(|id| test(id as u64)).or_else(|| {
             let id = address.checked_sub(self.base)? / self.stride;
@@ -122,7 +122,7 @@ macro_rules! slot {
 
 /// Lookup, clearing and deferral of one slot list.
 macro_rules! slot_bindings {
-    ($has:ident, $clear:ident, $defer:ident, $require:ident, $slots:ident, $slot:ident) => {
+    ($has:ident, $clear:ident, $defer:ident, $require:ident, $slots:ident, $slot:ident, $callback:ty) => {
         pub(crate) fn $require(&mut self, slot: u32) {
             self.$slots[slot as usize].required = true;
         }
@@ -131,10 +131,8 @@ macro_rules! slot_bindings {
             self.$slots.iter().any(|slot| slot.key == key && slot.callback.is_some())
         }
 
-        pub(crate) fn $clear(&mut self, key: FieldKeyId) {
-            if let Some(slot) = self.$slots.iter_mut().find(|slot| slot.key == key) {
-                slot.callback = None;
-            }
+        pub(crate) fn $clear(&mut self, key: FieldKeyId) -> Option<$callback> {
+            self.$slots.iter_mut().find(|slot| slot.key == key).and_then(|slot| slot.callback.take())
         }
 
         /// Creates the slot when it is new and leaves it optional.
@@ -187,11 +185,10 @@ pub(crate) struct MapCore {
     pub(crate) identities: Vec<IdentityWindow>,
     /// Global pre-access hook.
     pub(crate) pre_access: Option<PreAccessCallback>,
-    /// Field buffers of the current generic access.
-    pub(crate) scratch: UnsafeCell<AccessScratch>,
-    /// Wide values of the current access of a wide register.
-    pub(crate) wide: UnsafeCell<WideAccessValues>,
     pub(crate) logger: *mut c_void,
+    pub(crate) context_type: TypeId,
+    pub(crate) self_ref: Weak<MapCore>,
+    pub(crate) dispatch_depth: Cell<u32>,
     // Configuration; frozen at finish.
     pub(crate) arena: EntityArena,
     pub(crate) identity_slots: Vec<IdentitySlot>,
@@ -204,18 +201,14 @@ pub(crate) struct MapCore {
     pub(crate) compiled_names: Vec<Rc<str>>,
     pub(crate) rejection_policy: IdentityRejectionPolicy,
     pub(crate) name_prefix: String,
+    pub(crate) prefix_names: bool,
     pub(crate) size: u64,
     pub(crate) default_scope: ResetScope,
     pub(crate) finalized: bool,
 }
 
-// SAFETY: a map is owned by one device and every entry point runs under the
-// device's BQL, one access at a time. Nothing hands out shared references.
-unsafe impl Send for MapCore {}
-unsafe impl Sync for MapCore {}
-
 impl MapCore {
-    pub(crate) fn new(size: u64, name: impl Into<String>) -> Result<Self, Error> {
+    pub(crate) fn new(size: u64, name: impl Into<String>, context_type: TypeId) -> Result<Self, Error> {
         if size == 0 || size % 4 != 0 {
             return Err(Error::configuration("invalid map size"));
         }
@@ -223,9 +216,10 @@ impl MapCore {
             formula: None,
             identities: Vec::new(),
             pre_access: None,
-            scratch: UnsafeCell::new(AccessScratch::new()),
-            wide: UnsafeCell::new(WideAccessValues::default()),
             logger: ptr::null_mut(),
+            context_type,
+            self_ref: Weak::new(),
+            dispatch_depth: Cell::new(0),
             arena: EntityArena::new(),
             identity_slots: Vec::new(),
             index_slots: Vec::new(),
@@ -237,6 +231,7 @@ impl MapCore {
             compiled_names: Vec::new(),
             rejection_policy: IdentityRejectionPolicy::AccessError,
             name_prefix: name.into(),
+            prefix_names: true,
             size,
             default_scope: ResetScope::GLOBAL,
             finalized: false,
@@ -251,9 +246,9 @@ impl MapCore {
     }
 
     pub(crate) fn mutable_bindings(&self) -> Result<(), Error> {
-        if self.finalized {
+        if self.finalized || self.dispatch_depth.get() != 0 {
             return Err(Error::configuration(
-                "callback/resolver bindings are frozen after finish",
+                "callback/resolver bindings are frozen after finish or during dispatch",
             ));
         }
         Ok(())
@@ -267,23 +262,9 @@ impl MapCore {
         self.arena.entities().map(|node| node as *const EntityState as NodePtr)
     }
 
-    /// Index field buffer of the current access.
-    #[inline(always)]
-    pub(crate) fn index_scratch(&self) -> *mut FieldArray {
-        // SAFETY: one access at a time; the buffer lives as long as the map.
-        unsafe { ptr::addr_of_mut!((*self.scratch.get()).index) }
-    }
-
-    /// Mapped field buffer of the current access.
-    #[inline(always)]
-    pub(crate) fn mapped_scratch(&self) -> *mut FieldArray {
-        // SAFETY: as `index_scratch`.
-        unsafe { ptr::addr_of_mut!((*self.scratch.get()).mapped) }
-    }
-
-    slot_bindings!(has_identity_slot, clear_identity_slot, defer_identity_slot, require_identity_slot, identity_slots, IdentitySlot);
-    slot_bindings!(has_index_slot, clear_index_slot, defer_index_slot, require_index_slot, index_slots, IndexSlot);
-    slot_bindings!(has_pre_slot, clear_pre_slot, defer_pre_slot, require_pre_slot, pre_slots, PreSlot);
+    slot_bindings!(has_identity_slot, clear_identity_slot, defer_identity_slot, require_identity_slot, identity_slots, IdentitySlot, IdentityResolverCallback);
+    slot_bindings!(has_index_slot, clear_index_slot, defer_index_slot, require_index_slot, index_slots, IndexSlot, IndexResolverCallback);
+    slot_bindings!(has_pre_slot, clear_pre_slot, defer_pre_slot, require_pre_slot, pre_slots, PreSlot, PreAccessCallback);
 
     /// Creates or finds the keyed hook slot `key` names.
     pub(crate) fn pre_access_slot(&mut self, key: FieldKeyId, name: &'static str) -> u32 {
@@ -435,6 +416,8 @@ impl MapCore {
     pub(crate) fn instantiate_entity(&mut self, scope: &RegScope, desc: &EntityDesc) -> Result<Vec<NodePtr>, Error> {
         self.mutable_layout()?;
         let before = self.arena.len();
+        let slot_count = self.index_slots.len();
+        let required: Vec<bool> = self.index_slots.iter().map(|slot| slot.required).collect();
         let nodes = self.instantiate(
             desc.registers,
             &scope.name,
@@ -445,6 +428,10 @@ impl MapCore {
             let group = group.describe(desc.registers, &nodes, self).and_then(|group| self.install_group(group));
             if let Err(error) = group {
                 self.arena.truncate(before);
+                self.index_slots.truncate(slot_count);
+                for (slot, required) in self.index_slots.iter_mut().zip(required) {
+                    slot.required = required;
+                }
                 return Err(error);
             }
         }
@@ -464,8 +451,12 @@ impl MapCore {
         if self.formula.is_some() {
             return Err(Error::configuration("register layout is installed"));
         }
-        let (before, owner) = (self.arena.len(), self as *mut MapCore);
-        let path = join_name(&self.name_prefix, prefix);
+        let before = self.arena.len();
+        let path = if self.prefix_names {
+            join_name(&self.name_prefix, prefix)
+        } else {
+            prefix.to_owned()
+        };
         let mut nodes = Vec::with_capacity(descs.len());
         for (added, desc) in descs.iter().enumerate() {
             let name = join_name(&path, desc.name);
@@ -474,7 +465,6 @@ impl MapCore {
                 name,
                 instance,
                 scope,
-                owner,
                 (before + added) as u32,
                 self.size,
             );
@@ -498,6 +488,7 @@ impl MapCore {
             install_default_layout(self)?;
         }
         self.validate_resolver_bindings()?;
+        self.validate_snapshot_schema()?;
         if self.finalized {
             return Ok(());
         }
@@ -533,7 +524,7 @@ impl MapCore {
             if decoder.decode(address, out).is_some() {
                 let lane = address & 3;
                 if lane >= out.available || size as u64 > out.available - lane {
-                    return Err(Failure::new(ErrorKind::Decode, "access crosses selected view target"));
+                    return Err(Failure::new(ErrorKind::Unsupported, "access crosses selected view target"));
                 }
                 out.target += lane;
                 out.available -= lane;
@@ -552,9 +543,21 @@ impl MapCore {
 /// Registers are created up front, placed by views, then frozen with
 /// [`finish`](Self::finish). Every entry point receives the context, so the
 /// map never stores it and the engine is compiled once for all devices.
+///
+/// ```compile_fail
+/// use register_framework::RegisterMap;
+/// fn assert_send<T: Send>() {}
+/// assert_send::<RegisterMap<()>>();
+/// ```
+///
+/// ```compile_fail
+/// use register_framework::RegisterMap;
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<RegisterMap<()>>();
+/// ```
 pub struct RegisterMap<Ctx: 'static = ()> {
-    pub(crate) core: Box<MapCore>,
-    marker: PhantomData<fn(Ctx)>,
+    pub(crate) core: Rc<MapCore>,
+    marker: PhantomData<fn(Ctx) -> Ctx>,
 }
 
 /// A dangling but non-null context for maps without a device.
@@ -565,17 +568,28 @@ fn no_context() -> CtxPtr {
 
 impl<Ctx: 'static> RegisterMap<Ctx> {
     pub fn new(size: u64, name: impl Into<String>) -> Result<Self, Error> {
+        let mut state = MapCore::new(size, name, TypeId::of::<Ctx>())?;
+        let core = Rc::new_cyclic(|owner| {
+            state.self_ref = owner.clone();
+            state
+        });
         Ok(Self {
-            core: Box::new(MapCore::new(size, name)?),
+            core,
             marker: PhantomData,
         })
+    }
+
+    pub(crate) fn core_mut(&mut self) -> &mut MapCore {
+        // SAFETY: `RegisterMap` never exposes or clones its strong `Rc`; `&mut self`
+        // excludes public operations that could temporarily upgrade a weak handle.
+        unsafe { &mut *(Rc::as_ptr(&self.core) as *mut MapCore) }
     }
 
     /// Creates the registers and access groups of one entity from a static
     /// descriptor table, as the `reg_entity!` macro emits. Prefer the macro.
     #[doc(hidden)]
     pub fn instantiate_entity(&mut self, scope: &RegScope, desc: &EntityDesc) -> Result<Vec<EntityRef>, Error> {
-        Ok(self.core.instantiate_entity(scope, desc)?.into_iter().map(|node| EntityRef { node }).collect())
+        Ok(self.core_mut().instantiate_entity(scope, desc)?.into_iter().map(|node| EntityRef::from_node(&self.core, node)).collect())
     }
 
     /// Creates one register and returns a typed view of its elements. `RANK`
@@ -591,28 +605,30 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
                 desc.name
             )));
         }
+        if T::BITS != <T::Raw as RegisterRaw>::BITS {
+            return Err(Error::configuration("register value and raw widths differ"));
+        }
         let scope = self.core.default_scope;
-        let node = self.core.instantiate(&[desc], "", instance, scope)?[0];
-        // SAFETY: `node` was created for `T` and rank `RANK` above.
-        Ok(unsafe { RegView::from_node(node) })
+        let node = self.core_mut().instantiate(&[desc], "", instance, scope)?[0];
+        Ok(RegView::from_node(&self.core, node))
     }
 
     /// Freezes the layout and callback bindings. Without an explicit layout,
     /// every register is mapped at its own offset.
     pub fn finish(&mut self) -> Result<(), Error> {
-        self.core.finish()
+        self.core_mut().finish()
     }
 
     /// Installs an explicit address space in place of the default layout.
     pub fn apply_layout(&mut self, space: &AddressSpace) -> Result<(), Error> {
-        compile_layout(&mut self.core, space.root(), false, Rules::Dynamic)
+        compile_layout(self.core_mut(), space.root(), false, Rules::Dynamic)
     }
 
     /// Installs the layout a device declared next to its registers. Declared
     /// layouts follow the stricter rules of the C++ static installer: registers
     /// never shadow one another and a reserve of any priority is accepted.
     pub fn apply_declared_layout(&mut self, space: &AddressSpace) -> Result<(), Error> {
-        compile_layout(&mut self.core, space.root(), false, Rules::Declared)
+        compile_layout(self.core_mut(), space.root(), false, Rules::Declared)
     }
 
     /// Size of the guest address space views are placed in.
@@ -729,7 +745,8 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
         F: Fn(&mut Ctx, &RegAccessInfo) + 'static,
     {
         self.core.mutable_bindings()?;
-        self.core.pre_access = Some(pre_access_callback(callback));
+        let old = self.core_mut().pre_access.replace(pre_access_callback(callback));
+        drop(old);
         Ok(())
     }
 
@@ -739,13 +756,15 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
         F: Fn(&mut Ctx, &RegAccessInfo) -> Result<(), Error> + 'static,
     {
         self.core.mutable_bindings()?;
-        self.core.pre_access = Some(try_pre_access_callback(callback));
+        let old = self.core_mut().pre_access.replace(try_pre_access_callback(callback));
+        drop(old);
         Ok(())
     }
 
     pub fn clear_pre_access(&mut self) -> Result<(), Error> {
         self.core.mutable_bindings()?;
-        self.core.pre_access = None;
+        let old = self.core_mut().pre_access.take();
+        drop(old);
         Ok(())
     }
 
@@ -760,7 +779,8 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
         F: Fn(&mut Ctx, &IdentityResolveRequest) -> Result<u32, Error> + 'static,
     {
         self.core.mutable_bindings()?;
-        self.core.identity_resolver = Some(identity_resolver_callback(resolver));
+        let old = self.core_mut().identity_resolver.replace(identity_resolver_callback(resolver));
+        drop(old);
         Ok(())
     }
 
@@ -770,8 +790,9 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
         F: Fn(&mut Ctx, &IdentityResolveRequest) -> Result<u32, Error> + 'static,
     {
         self.core.mutable_bindings()?;
-        let slot = self.core.identity_slot(key.id(), key.name);
-        self.core.identity_slots[slot as usize].callback = Some(identity_resolver_callback(resolver));
+        let slot = self.core_mut().identity_slot(key.id(), key.name);
+        let old = self.core_mut().identity_slots[slot as usize].callback.replace(identity_resolver_callback(resolver));
+        drop(old);
         Ok(())
     }
 
@@ -782,8 +803,9 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
         F: Fn(&mut Ctx, &RegAccessInfo) -> Result<u32, Error> + 'static,
     {
         self.core.mutable_bindings()?;
-        let slot = self.core.index_slot(key.id(), key.name);
-        self.core.index_slots[slot as usize].callback = Some(index_resolver_callback(resolver));
+        let slot = self.core_mut().index_slot(key.id(), key.name);
+        let old = self.core_mut().index_slots[slot as usize].callback.replace(index_resolver_callback(resolver));
+        drop(old);
         Ok(())
     }
 
@@ -794,8 +816,9 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
         F: Fn(&mut Ctx, u32, u32) -> Result<u32, Error> + 'static,
     {
         self.core.mutable_bindings()?;
-        let slot = self.core.index_slot(key.id(), key.name);
-        self.core.index_slots[slot as usize].callback = Some(coordinate_resolver_callback(resolver));
+        let slot = self.core_mut().index_slot(key.id(), key.name);
+        let old = self.core_mut().index_slots[slot as usize].callback.replace(coordinate_resolver_callback(resolver));
+        drop(old);
         Ok(())
     }
 
@@ -805,8 +828,9 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
         F: Fn(&mut Ctx, &RegAccessInfo) + 'static,
     {
         self.core.mutable_bindings()?;
-        let slot = self.core.pre_access_slot(key.id(), key.name);
-        self.core.pre_slots[slot as usize].callback = Some(pre_access_callback(callback));
+        let slot = self.core_mut().pre_access_slot(key.id(), key.name);
+        let old = self.core_mut().pre_slots[slot as usize].callback.replace(pre_access_callback(callback));
+        drop(old);
         Ok(())
     }
 
@@ -816,15 +840,17 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
         F: Fn(&mut Ctx, &RegAccessInfo) -> Result<(), Error> + 'static,
     {
         self.core.mutable_bindings()?;
-        let slot = self.core.pre_access_slot(key.id(), key.name);
-        self.core.pre_slots[slot as usize].callback = Some(try_pre_access_callback(callback));
+        let slot = self.core_mut().pre_access_slot(key.id(), key.name);
+        let old = self.core_mut().pre_slots[slot as usize].callback.replace(try_pre_access_callback(callback));
+        drop(old);
         Ok(())
     }
 
     /// Removes the resolver of every identity family that names no key.
     pub fn clear_identity_resolver(&mut self) -> Result<(), Error> {
         self.core.mutable_bindings()?;
-        self.core.identity_resolver = None;
+        let old = self.core_mut().identity_resolver.take();
+        drop(old);
         Ok(())
     }
 
@@ -841,7 +867,8 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
     /// Removes the resolver of the identity families a view declared with `key`.
     pub fn clear_window_resolver<Tag: 'static>(&mut self, key: FieldKey<Tag, u32>) -> Result<(), Error> {
         self.core.mutable_bindings()?;
-        self.core.clear_identity_slot(key.id());
+        let old = self.core_mut().clear_identity_slot(key.id());
+        drop(old);
         Ok(())
     }
 
@@ -853,14 +880,15 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
     /// Announces an identity resolver that is bound after the layout exists.
     pub fn defer_window_resolver<Tag: 'static>(&mut self, key: FieldKey<Tag, u32>) -> Result<(), Error> {
         self.core.mutable_layout()?;
-        self.core.defer_identity_slot(key.id(), key.name);
+        self.core_mut().defer_identity_slot(key.id(), key.name);
         Ok(())
     }
 
     /// Removes the index resolver an access group declared with `key`.
     pub fn clear_access_resolver<Tag: 'static>(&mut self, key: FieldKey<Tag, u32>) -> Result<(), Error> {
         self.core.mutable_bindings()?;
-        self.core.clear_index_slot(key.id());
+        let old = self.core_mut().clear_index_slot(key.id());
+        drop(old);
         Ok(())
     }
 
@@ -872,14 +900,15 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
     /// Announces an index resolver that is bound after the layout exists.
     pub fn defer_access_resolver<Tag: 'static>(&mut self, key: FieldKey<Tag, u32>) -> Result<(), Error> {
         self.core.mutable_layout()?;
-        self.core.defer_index_slot(key.id(), key.name);
+        self.core_mut().defer_index_slot(key.id(), key.name);
         Ok(())
     }
 
     /// Removes the hook a view declared with `key`.
     pub fn clear_bound_pre_access<Tag: 'static>(&mut self, key: PreAccessKey<Tag>) -> Result<(), Error> {
         self.core.mutable_bindings()?;
-        self.core.clear_pre_slot(key.id());
+        let old = self.core_mut().clear_pre_slot(key.id());
+        drop(old);
         Ok(())
     }
 
@@ -891,17 +920,17 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
     /// Announces a hook that is bound after the layout exists.
     pub fn defer_pre_access<Tag: 'static>(&mut self, key: PreAccessKey<Tag>) -> Result<(), Error> {
         self.core.mutable_layout()?;
-        self.core.defer_pre_slot(key.id(), key.name);
+        self.core_mut().defer_pre_slot(key.id(), key.name);
         Ok(())
     }
 
     /// Attaches a logger; the hlog registry keeps ownership of it.
     pub fn set_logger(&mut self, logger: &hlog::SharedLogger) {
-        self.core.logger = logger.raw_handle();
+        self.core_mut().logger = logger.raw_handle();
     }
 
     pub fn clear_logger(&mut self) {
-        self.core.logger = ptr::null_mut();
+        self.core_mut().logger = ptr::null_mut();
     }
 
     pub fn has_logger(&self) -> bool {
@@ -910,7 +939,7 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
 
     /// How a bus access ends when an identity resolver rejects it.
     pub fn set_identity_rejection_policy(&mut self, policy: IdentityRejectionPolicy) {
-        self.core.rejection_policy = policy;
+        self.core_mut().rejection_policy = policy;
     }
 }
 
@@ -961,6 +990,8 @@ pub struct RegisterSpaceSpec {
     pub scope: ResetScope,
     /// Freeze the layout as soon as the bank is built.
     pub finalize_on_build: bool,
+    /// Omit the map name from default register and snapshot names.
+    pub root_scope: bool,
 }
 
 impl RegisterSpaceSpec {
@@ -971,6 +1002,7 @@ impl RegisterSpaceSpec {
             map_name: String::new(),
             scope: ResetScope::GLOBAL,
             finalize_on_build: false,
+            root_scope: false,
         }
     }
 
@@ -986,6 +1018,12 @@ impl RegisterSpaceSpec {
 
     pub fn finalize(mut self) -> Self {
         self.finalize_on_build = true;
+        self
+    }
+
+    /// Places generated names at the root instead of below the map name.
+    pub fn root_scope(mut self) -> Self {
+        self.root_scope = true;
         self
     }
 }
@@ -1015,7 +1053,8 @@ impl<B, Ctx: 'static> RegisterBank<B, Ctx> {
         make: impl FnOnce(&mut RegisterMap<Ctx>) -> Result<B, Error>,
     ) -> Result<Self, Error> {
         let mut map = RegisterMap::<Ctx>::new(spec.size_bytes, spec.map_name)?;
-        map.core.default_scope = spec.scope;
+        map.core_mut().default_scope = spec.scope;
+        map.core_mut().prefix_names = !spec.root_scope;
         let regs = make(&mut map)?;
         if spec.finalize_on_build {
             map.finish()?;
@@ -1102,7 +1141,7 @@ pub(crate) enum ResolverDecl {
 /// Condition holding while the access carries an identity of `domain`.
 pub(crate) fn identity_domain_condition(domain: u32) -> Condition {
     Condition {
-        callback: condition_callback(move |_: &mut (), info: &RegAccessInfo| {
+        callback: static_condition_callback(move |info: &RegAccessInfo| {
             Ok(info.identity_domain() == Some(domain))
         }),
     }
@@ -1150,13 +1189,22 @@ impl MapCore {
         if group.members.is_empty() {
             return Err(invalid("has no member"));
         }
+        let mut fields = std::collections::HashSet::new();
+        if !group.coordinates.iter().all(|coordinate| fields.insert(coordinate.key.id)) {
+            return Err(invalid("has duplicate coordinate names"));
+        }
         for derivation in &group.derivations {
             if !group.coordinates.iter().any(|coordinate| coordinate.key.id == derivation.source.id) {
                 return Err(invalid("a derivation has no source coordinate"));
             }
-            match &derivation.resolver {
-                Resolver::Slot(u32::MAX) => return Err(invalid("a derivation has no resolver")),
-                _ => {}
+            if derivation.fallback.is_some_and(|key| !group.coordinates.iter().any(|coordinate| coordinate.key.id == key.id)) {
+                return Err(invalid("a derivation has an unknown fallback"));
+            }
+            if !fields.insert(derivation.output.id) {
+                return Err(invalid("has duplicate output names"));
+            }
+            if matches!(derivation.resolver, Resolver::Slot(u32::MAX)) {
+                return Err(invalid("a derivation has no resolver"));
             }
         }
         // `(resolver slot, metadata only)` of the fast plan, if there is one.
@@ -1173,22 +1221,27 @@ impl MapCore {
             coordinates,
             derivations,
         } = group;
+        let single = single.filter(|_| members.iter().all(|node| entity(*node).derivations.is_empty()));
         let plan = Rc::new(AccessGroupPlan {
             name: Rc::from(name),
             coordinates,
             derivations,
         });
-        for node in members {
-            // SAFETY: the map is being configured and no other reference to
-            // the node exists.
-            let register = unsafe { entity_mut(node) };
-            if let Some((slot, metadata_only)) = single {
-                let (coordinate, derivation) = (&plan.coordinates[0], &plan.derivations[0]);
-                if usize::from(coordinate.dimension) >= usize::from(register.rank) {
+        for &node in &members {
+            let register = entity(node);
+            for coordinate in &plan.coordinates {
+                if !coordinate.identity && usize::from(coordinate.dimension) >= usize::from(register.rank) {
                     return Err(invalid("coordinate dimension outside rank"));
                 }
+            }
+        }
+        for node in members {
+            let id = entity(node).id;
+            let register = self.arena.get_mut(id).expect("validated group member");
+            register.single_index = single.map(|(slot, metadata_only)| {
+                let (coordinate, derivation) = (&plan.coordinates[0], &plan.derivations[0]);
                 let dimension = usize::from(coordinate.dimension);
-                register.single_index = Some(Box::new(SingleIndexPlan {
+                Box::new(SingleIndexPlan {
                     site: MappedIndexSite {
                         source: coordinate.key.id,
                         output: derivation.output.id,
@@ -1200,8 +1253,8 @@ impl MapCore {
                     coefficient: register.multipliers[dimension],
                     resolver: slot,
                     metadata_only,
-                }));
-            }
+                })
+            });
             register.derivations.push(Derivation {
                 name: Rc::clone(&plan.name),
                 plan: Rc::clone(&plan),
@@ -1298,7 +1351,7 @@ impl<Ctx: 'static> DerivationBuilder<Ctx> {
 pub struct AccessGroup<'a, Ctx: 'static> {
     core: &'a mut MapCore,
     name: String,
-    members: Vec<NodePtr>,
+    members: Vec<EntityRef>,
     coordinates: Vec<Coordinate>,
     derivations: Vec<DerivationDecl>,
     marker: PhantomData<fn(Ctx)>,
@@ -1309,7 +1362,7 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
     pub fn access_group(&mut self, name: &str) -> Result<AccessGroup<'_, Ctx>, Error> {
         self.core.mutable_bindings()?;
         Ok(AccessGroup {
-            core: &mut self.core,
+            core: self.core_mut(),
             name: name.to_owned(),
             members: Vec::new(),
             coordinates: Vec::new(),
@@ -1322,7 +1375,7 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
 impl<Ctx: 'static> AccessGroup<'_, Ctx> {
     /// Adds a register to the group.
     pub fn member<T: RegisterValue, const RANK: usize>(mut self, register: &RegView<T, Ctx, RANK>) -> Self {
-        self.members.push(register.node());
+        self.members.push(EntityRef::new(register));
         self
     }
 
@@ -1366,6 +1419,10 @@ impl<Ctx: 'static> AccessGroup<'_, Ctx> {
         let first = coordinates.first().map(|coordinate| coordinate.key);
         let invalid = |what: &str| Error::configuration(format!("access group {name}: {what}"));
         let name = name.as_str();
+        let slot_count = core.index_slots.len();
+        let required: Vec<bool> = core.index_slots.iter().map(|slot| slot.required).collect();
+        let result = (|| {
+        let members = members.iter().map(|member| member.resolve(core)).collect::<Result<Vec<_>, _>>()?;
         let mut plan = Vec::with_capacity(derivations.len());
         for mut derivation in derivations {
             derivation.source = derivation.source.or(first);
@@ -1380,5 +1437,13 @@ impl<Ctx: 'static> AccessGroup<'_, Ctx> {
             coordinates,
             derivations: plan,
         })
+        })();
+        if result.is_err() {
+            core.index_slots.truncate(slot_count);
+            for (slot, required) in core.index_slots.iter_mut().zip(required) {
+                slot.required = required;
+            }
+        }
+        result
     }
 }

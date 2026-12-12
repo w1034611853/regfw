@@ -7,7 +7,6 @@ use std::fmt;
 use std::ptr;
 use std::rc::Rc;
 
-use crate::behavior::Access;
 use crate::decoder::{entity, AliasEntry};
 use crate::entity::{NodePtr, RegView};
 use crate::map_core::RegisterMap;
@@ -73,31 +72,25 @@ fn visible(scopes: &[LayoutScope], id: usize) -> bool {
 
 /// Replaces the `[index]` of every repeated scope in `name` by its axis symbol.
 fn symbolic(scopes: &[LayoutScope], name: &str) -> String {
-    let mut out = name.to_owned();
+    let mut edits = Vec::new();
     for (id, scope) in scopes.iter().enumerate() {
         let Some((_, _, index)) = scope.repeat.filter(|repeat| repeat.0 > 1) else {
             continue;
         };
         let suffix = format!("[{index}]");
-        if !scope.name.ends_with(&suffix) || !out.starts_with(&scope.name) {
+        if !scope.name.ends_with(&suffix) || !name.starts_with(&scope.name) {
             continue;
         }
-        if out
-            .as_bytes()
-            .get(scope.name.len())
-            .is_some_and(|next| *next != b'.' && *next != b'+')
-        {
+        if name.as_bytes().get(scope.name.len()).is_some_and(|next| *next != b'.' && *next != b'+') {
             continue;
         }
-        let symbol = axes(scopes, id)
-            .last()
-            .expect("a repeated scope has an axis")
-            .symbol
-            .clone();
-        out.replace_range(
-            scope.name.len() - suffix.len()..scope.name.len(),
-            &format!("[{symbol}]"),
-        );
+        let symbol = axes(scopes, id).last().expect("a repeated scope has an axis").symbol.clone();
+        edits.push((scope.name.len() - suffix.len(), scope.name.len(), format!("[{symbol}]")));
+    }
+    edits.sort_by_key(|edit| std::cmp::Reverse(edit.0));
+    let mut out = name.to_owned();
+    for (start, end, replacement) in edits {
+        out.replace_range(start..end, &replacement);
     }
     out
 }
@@ -253,7 +246,7 @@ struct Selection {
     node: NodePtr,
     scope: u32,
     /// Bus address of the register's origin inside the view.
-    origin: u64,
+    origin: i128,
     low: u64,
     high: u64,
     words: usize,
@@ -321,7 +314,7 @@ fn visible_rows(core: &MapCore, scopes: &[LayoutScope]) -> Vec<Vec<String>> {
         }
         let (linear, byte) = (alias.entry.linear as usize, alias.entry.byte_offset);
         let node = entity(alias.entry.node);
-        let origin = address - node.layout.local_addresses[linear] - u64::from(byte);
+        let origin = i128::from(address) - i128::from(node.layout.local_addresses[linear]) - i128::from(byte);
         let position = groups.iter().position(|group| {
             group.scope == alias.scope && ptr::eq(group.node, alias.entry.node) && group.origin == origin
         });
@@ -349,13 +342,13 @@ fn visible_rows(core: &MapCore, scopes: &[LayoutScope]) -> Vec<Vec<String>> {
         *group.elements.entry(linear).or_default() += 1;
         *group.lanes.entry(linear).or_default() |= 1 << (byte / 4);
     }
-    let mut families: BTreeMap<(String, String, u64), Vec<usize>> = BTreeMap::new();
+    let mut families: BTreeMap<(String, String, i128), Vec<usize>> = BTreeMap::new();
     for (index, group) in groups.iter().enumerate() {
         let node = entity(group.node);
         let view = decoder.scopes[group.scope as usize].name.to_string();
         let mut origin = group.origin;
         for axis in axes(scopes, group.scope as usize) {
-            origin -= axis.index * axis.stride;
+            origin -= i128::from(axis.index * axis.stride);
         }
         let register = node
             .name
@@ -376,7 +369,8 @@ fn visible_rows(core: &MapCore, scopes: &[LayoutScope]) -> Vec<Vec<String>> {
         for &index in &members[..if compact { 1 } else { members.len() }] {
             let (group, node) = (&groups[index], entity(groups[index].node));
             let view = decoder.scopes[group.scope as usize].name.to_string();
-            let mut address = hex(group.origin + node.layout.local_addresses[0]);
+            let base = group.origin + i128::from(node.layout.local_addresses[0]);
+            let mut address = u64::try_from(base).map(hex).unwrap_or_else(|_| base.to_string());
             for (dimension, stride) in node.layout.strides.iter().enumerate() {
                 address.push_str(&format!(" + x{dimension}*{}", hex(*stride)));
             }
@@ -735,8 +729,10 @@ fn explain_rest(
     let node = entity(alias.entry.node);
     let linear = alias.entry.linear as usize;
     let offset = alias.entry.byte_offset + (alias.target & 3) as u32;
+    crate::access::validate_geometry(node.widths, node.value_bytes, offset, size)
+        .map_err(|failure| failure.message.to_owned())?;
     let element = node.element_name(alias.entry.linear);
-    let register = &element[node.entity_name().len() + 1..];
+    let register = element.rsplit('.').next().unwrap_or(element.as_str());
     let _ = fmt::Write::write_fmt(
         out,
         format_args!(
@@ -747,7 +743,7 @@ fn explain_rest(
             node.name
         ),
     );
-    let read_only = kind == RegTransactionKind::Write && node.custom.is_none() && node.builtin == Access::Ro;
+    let read_only = kind == RegTransactionKind::Write && node.plain_ro();
     if read_only {
         out.push_str("     read-only write: Ignored; index, pre_access, transaction staging and on_write skipped\n");
     }
@@ -793,20 +789,28 @@ fn explain_rest(
     if size == 8 && alias.target % 8 != 0 {
         return Err("invalid 64-bit access pair".to_owned());
     }
-    let first_beat = match (kind, node.transaction_policy.read) {
-        (RegTransactionKind::Read, ReadMode::LowToHigh | ReadMode::LatchHighOnLowRead) => Some(0),
-        (RegTransactionKind::Read, ReadMode::HighToLow | ReadMode::LatchLowOnHighRead) => {
-            Some(node.value_bytes - u32::from(size))
+    if kind == RegTransactionKind::Read {
+        let mode = node.transaction_policy.read;
+        let high = matches!(mode, ReadMode::HighToLow | ReadMode::LatchLowOnHighRead);
+        let first = if high {
+            node.value_bytes.checked_sub(u32::from(size)).ok_or_else(|| "access exceeds register value".to_owned())?
+        } else {
+            0
+        };
+        match mode {
+            ReadMode::LowToHigh | ReadMode::HighToLow => {
+                let _ = fmt::Write::write_fmt(out, format_args!(
+                    "  -> TRANSACTION first beat byte_offset={first} size={size}; continuation needs an active snapshot\n"
+                ));
+            }
+            ReadMode::LatchHighOnLowRead | ReadMode::LatchLowOnHighRead => {
+                let _ = fmt::Write::write_fmt(out, format_args!(
+                    "  -> TRANSACTION first beat byte_offset={first} size={size}; neighboring window is latched for the next beat\n"
+                ));
+            }
+            ReadMode::NativeOnly => out.push_str("  -> TRANSACTION native aligned beats only\n"),
+            ReadMode::Independent => {}
         }
-        _ => None,
-    };
-    if let Some(first) = first_beat {
-        let _ = fmt::Write::write_fmt(
-            out,
-            format_args!(
-                "  -> TRANSACTION first beat byte_offset={first} size={size}; continuation needs an active snapshot\n"
-            ),
-        );
     }
     let element = if remapped && allowed && !read_only {
         "? (index resolver result required)".to_owned()
@@ -902,7 +906,7 @@ impl fmt::Display for RegDumpFieldValue {
             Self::Wide(words) => {
                 let top = words.last().expect("a wide field has limbs");
                 write!(f, "{top:#x}")?;
-                for word in &words[..words.len() - 1] {
+                for word in words[..words.len() - 1].iter().rev() {
                     write!(f, "{word:016x}")?;
                 }
                 Ok(())
@@ -1345,6 +1349,9 @@ impl<Ctx: 'static> RegisterMap<Ctx> {
     /// Writes every line of `dump` through the logger of the map.
     pub fn log_dump(&self, level: hlog::LogLevel, dump: &RegDump) {
         let level = level as u32;
+        if !self.core.log_enabled(level) {
+            return;
+        }
         for line in dump.to_string().lines() {
             write_line(&self.core, level, "RegDump", line);
         }

@@ -5,15 +5,16 @@
 //! transparent; a reserved part terminates decoding. Builders never fail: a
 //! fault is recorded and reported when the layout is applied.
 
+use std::any::TypeId;
 use std::collections::HashMap;
 use std::ptr;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::callback::{pre_access_callback, shared_pre_access, try_pre_access_callback, PreAccessCallback};
 use crate::decoder::{
-    entity, entity_mut, intern_array, Binding, ElementRecord, FormulaArraySpec, FormulaDecoder, Mount, NONE, Reserve, Rules, Scope, MAX_REDIRECT_TARGETS,
+    entity, intern_array, Binding, ElementRecord, FormulaArraySpec, FormulaDecoder, Mount, NONE, Reserve, Rules, Scope, MAX_REDIRECT_TARGETS,
 };
-use crate::entity::{NodePtr, RegView};
+use crate::entity::{EntityState, NodePtr, RegView};
 use crate::access_info::RegAccessInfo;
 use crate::map_core::{IdentityWindow, LayoutScope, MapCore};
 use crate::types::*;
@@ -42,9 +43,10 @@ pub const fn repeat(count: u64) -> RepeatSpec {
 }
 
 /// One register of a bundle, without its type.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct EntityRef {
-    pub(crate) node: NodePtr,
+    pub(crate) owner: Weak<MapCore>,
+    pub(crate) entity: u32,
 }
 
 impl std::fmt::Debug for EntityRef {
@@ -57,26 +59,48 @@ impl EntityRef {
     /// Erases the type of one register.
     pub fn new<T: RegisterValue, Ctx: 'static, const RANK: usize>(register: &RegView<T, Ctx, RANK>) -> Self {
         Self {
-            node: register.node(),
+            owner: register.owner().clone(),
+            entity: register.entity_index(),
         }
+    }
+
+    pub(crate) fn from_node(owner: &Rc<MapCore>, node: NodePtr) -> Self {
+        Self {
+            owner: Rc::downgrade(owner),
+            entity: entity(node).id,
+        }
+    }
+
+    pub(crate) fn resolve(&self, core: &MapCore) -> Result<NodePtr, Error> {
+        let owner = self.owner.upgrade().ok_or_else(|| Error::configuration("register handle expired"))?;
+        if !std::ptr::eq(Rc::as_ptr(&owner), core) {
+            return Err(Error::configuration("cross-map entity"));
+        }
+        core.arena.node(self.entity).ok_or_else(|| Error::configuration("register handle expired"))
+    }
+
+    fn with_entity<R>(&self, f: impl FnOnce(&EntityState) -> R) -> R {
+        let owner = self.owner.upgrade().unwrap_or_else(|| panic!("register handle expired"));
+        let node = owner.arena.get(self.entity).unwrap_or_else(|| panic!("register handle expired"));
+        f(node)
     }
 
     /// Name of the entity the register belongs to: its name without the register.
     #[doc(hidden)]
     pub fn entity_name(&self) -> String {
-        entity(self.node).entity_name().to_owned()
+        self.with_entity(|node| node.entity_name().to_owned())
     }
 
     /// Static description of the register.
     #[doc(hidden)]
     pub fn metadata(&self) -> RegisterMetadata {
-        entity(self.node).metadata()
+        self.with_entity(EntityState::metadata)
     }
 
     /// Restores the reset value of the register and drops its in-flight transactions.
     #[doc(hidden)]
     pub fn reset(&self) {
-        entity(self.node).reset();
+        self.with_entity(EntityState::reset);
     }
 }
 
@@ -98,7 +122,7 @@ pub trait EntityBundle {
 
     /// Appends the registers of the bundle to `out`, in declaration order.
     fn registers_into(&self, out: &mut Vec<EntityRef>) {
-        out.extend(self.bundle().registers);
+        out.extend(self.bundle().registers.iter().cloned());
     }
 
     /// Static description of every register of the bundle, in declaration order.
@@ -111,7 +135,7 @@ pub trait EntityBundle {
     /// Restores the reset value of every register of the bundle.
     fn reset(&self) {
         for register in self.bundle().registers {
-            crate::decoder::entity(register.node).reset();
+            register.reset();
         }
     }
 }
@@ -124,9 +148,9 @@ pub trait EntityBundle {
 #[derive(Clone)]
 pub(crate) enum WindowTarget {
     /// Whole registers of one bundle, placed relative to its region.
-    Bundle { nodes: Vec<NodePtr>, base: u64, name: String },
+    Bundle { nodes: Vec<EntityRef>, base: u64, name: String },
     /// Elements `[first, first + count)` of one register.
-    Slice { node: NodePtr, first: u32, count: u32 },
+    Slice { node: EntityRef, first: u32, count: u32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,7 +163,7 @@ pub(crate) enum Use {
 #[derive(Clone)]
 pub(crate) enum PreAccessDecl {
     Key { id: FieldKeyId, name: &'static str },
-    Inline(Rc<PreAccessCallback>),
+    Inline { callback: Rc<PreAccessCallback>, context: TypeId },
 }
 
 /// Membership of one window in a repeated family.
@@ -263,8 +287,7 @@ fn region_name(name: &str) -> String {
 }
 
 /// Byte span of a register slice: from its first element to the end of its last.
-fn slice_span(node: NodePtr, first: u32, count: u32) -> Result<u64, String> {
-    let node = entity(node);
+fn slice_span(node: &EntityState, first: u32, count: u32) -> Result<u64, String> {
     let addresses = &node.layout.local_addresses;
     let Some(elements) = addresses.get(first as usize..first as usize + count as usize).filter(|e| !e.is_empty()) else {
         return Err("register span outside entity".to_owned());
@@ -326,7 +349,7 @@ impl AddressView {
         let child = ViewDescription::new(region_name(&bundle.name))
             .with_size(self.window.size - offset)
             .with_target(WindowTarget::Bundle {
-                nodes: bundle.registers.iter().map(|register| register.node).collect(),
+                nodes: bundle.registers,
                 base: bundle.base,
                 name: bundle.name,
             });
@@ -340,16 +363,18 @@ impl AddressView {
         offset: u64,
         priority: i32,
     ) -> Self {
-        let (node, first, count) = (target.node(), target.base_index(), target.count());
-        match slice_span(node, first, count) {
-            Ok(size) => {
-                let child = ViewDescription::new("REGISTER")
-                    .with_size(size)
-                    .with_target(WindowTarget::Slice { node, first, count });
-                self.append(child, offset, priority)
-            }
-            Err(message) => self.fault(message),
-        }
+        let (first, count) = (target.base_index(), target.count());
+        let size = match target.live().and_then(|core| {
+            let node = target.entity_in(&core)?;
+            slice_span(node, first, count).map_err(|message| Error::configuration(message))
+        }) {
+            Ok(size) => size,
+            Err(error) => return self.fault(error.message),
+        };
+        let child = ViewDescription::new("REGISTER")
+            .with_size(size)
+            .with_target(WindowTarget::Slice { node: EntityRef::new(target), first, count });
+        self.append(child, offset, priority)
     }
 
     /// Maps `repeat.count` copies of what `factory` builds. The factory sees
@@ -389,7 +414,7 @@ impl AddressView {
         if self.window.pre_access.is_some() {
             return self.fault("view pre_access already declared");
         }
-        self.window.pre_access = Some(PreAccessDecl::Inline(Rc::new(pre_access_callback(f))));
+        self.window.pre_access = Some(PreAccessDecl::Inline { callback: Rc::new(pre_access_callback(f)), context: TypeId::of::<Ctx>() });
         self
     }
 
@@ -401,7 +426,7 @@ impl AddressView {
         if self.window.pre_access.is_some() {
             return self.fault("view pre_access already declared");
         }
-        self.window.pre_access = Some(PreAccessDecl::Inline(Rc::new(try_pre_access_callback(f))));
+        self.window.pre_access = Some(PreAccessDecl::Inline { callback: Rc::new(try_pre_access_callback(f)), context: TypeId::of::<Ctx>() });
         self
     }
 
@@ -553,6 +578,7 @@ struct Flat<'r> {
     name: String,
     instance: Option<u32>,
     route: AccessRoute,
+    family: Option<(u64, u64, u64, u64)>,
     /// `(node, element, offset inside the window)`.
     elements: Vec<(NodePtr, u32, u64)>,
 }
@@ -606,7 +632,7 @@ fn same_shape(a: &ViewDescription, b: &ViewDescription) -> bool {
         Some(_) => None,
         None => None,
     };
-    let inline = |decl: &Option<PreAccessDecl>| matches!(decl, Some(PreAccessDecl::Inline(_)));
+    let inline = |decl: &Option<PreAccessDecl>| matches!(decl, Some(PreAccessDecl::Inline { .. }));
     let repeat = |w: &ViewDescription| w.repeat.as_ref().map(|repeat| (repeat.count, repeat.stride));
     if a.name != b.name
         || a.size != b.size
@@ -630,6 +656,20 @@ fn same_shape(a: &ViewDescription, b: &ViewDescription) -> bool {
 /// Applies an address space to a map. `implicit_root` marks the automatic
 /// root view, which maps every register at its own offset.
 pub(crate) fn compile_layout(core: &mut MapCore, root: &ViewDescription, implicit_root: bool, rules: Rules) -> Result<(), Error> {
+    let (pre_slots, pre_chains) = (core.pre_slots.len(), core.pre_chains.len());
+    let required: Vec<bool> = core.pre_slots.iter().map(|slot| slot.required).collect();
+    let result = compile_layout_inner(core, root, implicit_root, rules);
+    if result.is_err() {
+        core.pre_slots.truncate(pre_slots);
+        core.pre_chains.truncate(pre_chains);
+        for (slot, required) in core.pre_slots.iter_mut().zip(required) {
+            slot.required = required;
+        }
+    }
+    result
+}
+
+fn compile_layout_inner(core: &mut MapCore, root: &ViewDescription, implicit_root: bool, rules: Rules) -> Result<(), Error> {
     core.mutable_layout()?;
     let size = core.size;
     let prefix = core.name_prefix.clone();
@@ -643,7 +683,7 @@ pub(crate) fn compile_layout(core: &mut MapCore, root: &ViewDescription, implici
         canonical: HashMap::new(),
         groups: HashMap::new(),
     };
-    compiler.flatten(&bounded, 0, size, None, &prefix, None, AccessRoute::DIRECT)?;
+    compiler.flatten(&bounded, 0, size, None, &prefix, None, AccessRoute::DIRECT, None)?;
     compiler.compile(implicit_root, rules)
 }
 
@@ -651,7 +691,10 @@ pub(crate) fn compile_layout(core: &mut MapCore, root: &ViewDescription, implici
 /// own offset.
 pub(crate) fn install_default_layout(core: &mut MapCore) -> Result<(), Error> {
     let size = core.size;
-    let nodes: Vec<NodePtr> = core.nodes().collect();
+    let nodes: Vec<EntityRef> = core.nodes().map(|node| EntityRef {
+        owner: core.self_ref.clone(),
+        entity: entity(node).id,
+    }).collect();
     let name = if core.name_prefix.is_empty() {
         "<map>"
     } else {
@@ -689,6 +732,7 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
         parent_name: &str,
         mut instance: Option<u32>,
         mut route: AccessRoute,
+        parent_family: Option<(u64, u64, u64, u64)>,
     ) -> Result<(), Error> {
         let fail = |message: String| Error::configuration(message);
         let name = path(parent_name, w);
@@ -713,9 +757,12 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
         } else {
             name
         };
-        if let Some(repeat) = &w.repeat {
+        let family = if let Some(repeat) = &w.repeat {
             instance = Some(repeat.index as u32);
-        }
+            Some((repeat.count, repeat.stride, repeat.index, base - repeat.index * repeat.stride))
+        } else {
+            parent_family
+        };
         if route.is_direct() {
             route = w.route;
         }
@@ -727,6 +774,7 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
             name,
             instance,
             route,
+            family,
             elements: Vec::new(),
         });
         if w.use_ == Use::Mapping {
@@ -761,7 +809,7 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
         }
         let name = self.flat[id].name.clone();
         for child in &w.children {
-            self.flatten(child, base, w.size, Some(id), &name, instance, route)?;
+            self.flatten(child, base, w.size, Some(id), &name, instance, route, family)?;
         }
         Ok(())
     }
@@ -775,16 +823,20 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
         let mut spans: Vec<(NodePtr, u32, u32)> = Vec::new();
         let origin = match self.flat[id].window.target.as_ref().expect("a mapping has a target") {
             WindowTarget::Bundle { nodes, base, .. } => {
-                spans.extend(nodes.iter().map(|&node| (node, 0, entity(node).element_count())));
+                for node in nodes {
+                    let node = node.resolve(self.core).map_err(|error| fail(format!("{}: {name}", error.message)))?;
+                    spans.push((node, 0, entity(node).element_count()));
+                }
                 *base
             }
             WindowTarget::Slice { node, first, count } => {
-                let total = entity(*node).element_count();
+                let node = node.resolve(self.core).map_err(|error| fail(format!("{}: {name}", error.message)))?;
+                let total = entity(node).element_count();
                 if *count == 0 || *first >= total || *count > total - *first {
                     return Err(fail(format!("invalid empty/out-of-range mapped register span: {name}")));
                 }
-                spans.push((*node, *first, *count));
-                entity(*node).layout.local_addresses[*first as usize]
+                spans.push((node, *first, *count));
+                entity(node).layout.local_addresses[*first as usize]
             }
         };
         let base = self.flat[id].base;
@@ -792,9 +844,6 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
         let mut elements = Vec::new();
         for (node, first, count) in spans {
             let register = entity(node);
-            if !std::ptr::eq(register.owner(), &*self.core) {
-                return Err(fail(format!("cross-map entity in view: {name}")));
-            }
             for (element, address) in (first..first + count).map(|element| (element, register.layout.local_addresses[element as usize])) {
                 if address < origin || !fits(address - origin, register.occupied(), size) {
                     return Err(fail(format!(
@@ -856,23 +905,13 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
                 )));
             }
             // Every copy of a repeated family shares one window family.
-            let (copies, index) = flat
-                .window
-                .repeat
-                .as_ref()
-                .map_or((1, 0), |repeat| (repeat.count, repeat.index));
-            let stride = flat
-                .window
-                .repeat
-                .as_ref()
-                .filter(|repeat| repeat.stride != 0)
-                .map_or(flat.window.size, |repeat| repeat.stride);
+            let (copies, stride, index, family_base) = flat.family.unwrap_or((1, flat.window.size, 0, flat.base));
             let window = IdentityWindow {
-                base: flat.base - index * stride,
+                base: family_base,
                 count: copies as u32,
                 stride,
                 aperture_size: flat.window.size,
-                region_offset: 0,
+                region_offset: flat.base - (family_base + index * stride),
                 region_size: flat.window.size,
                 domain,
                 mode,
@@ -911,7 +950,10 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
                     self.core.require_pre_slot(slot);
                     Some(slot)
                 }
-                Some(PreAccessDecl::Inline(callback)) => {
+                Some(PreAccessDecl::Inline { callback, context }) => {
+                    if *context != self.core.context_type {
+                        return Err(fail("view pre_access context differs from its map".to_owned()));
+                    }
                     Some(self.core.add_pre_access_slot("inline", Some(shared_pre_access(callback.clone()))))
                 }
                 None => None,
@@ -933,11 +975,14 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
                 repeat: flat.window.repeat.as_ref().map(|repeat| (repeat.count, repeat.stride, repeat.index)),
                 target: flat.window.target.as_ref().map(|target| {
                     let (name, node) = match target {
-                        WindowTarget::Bundle { nodes, name, .. } if !nodes.is_empty() => (name.clone(), nodes[0]),
+                        WindowTarget::Bundle { nodes, name, .. } if !nodes.is_empty() => {
+                            (name.clone(), nodes[0].resolve(self.core).expect("validated mapping"))
+                        }
                         WindowTarget::Bundle { .. } => ("".to_owned(), ptr::null_mut()),
                         WindowTarget::Slice { node, .. } => {
-                            let register = entity(*node);
-                            (format!("{}.{}", register.entity_name(), register.name.rsplit('.').next().unwrap_or("")), *node)
+                            let node = node.resolve(self.core).expect("validated mapping");
+                            let register = entity(node);
+                            (register.name.clone(), node)
                         }
                     };
                     let reset = if node.is_null() {
@@ -1024,8 +1069,8 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
         // Storage keeps its identity; canonical addresses and display names
         // follow the first view that mapped each element.
         for (node, canonical) in canonical {
-            // SAFETY: `core` owns `node` exclusively while the layout is built.
-            let layout = &mut unsafe { entity_mut(node) }.layout;
+            let id = entity(node).id;
+            let layout = &mut core.arena.get_mut(id).expect("mapped entity exists").layout;
             for (element, (owner, address)) in canonical.owners.iter().zip(&canonical.addresses).enumerate() {
                 if let Some(owner) = owner {
                     layout.mapped_addresses[element] = *address;
@@ -1072,7 +1117,10 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
         // Canonical addresses must move in lockstep with the view offsets,
         // or the shape cannot describe them.
         let canonical_ok = elements.iter().all(|&(_, index, offset)| {
-            self.canonical[&node].addresses[index as usize] - origin == offset - first_offset
+            match (self.canonical[&node].addresses[index as usize].checked_sub(origin), offset.checked_sub(first_offset)) {
+                (Some(canonical), Some(mapped)) => canonical == mapped,
+                _ => false,
+            }
         });
         let mut spec = FormulaArraySpec::empty(count, occupied, 0);
         let mut decodable = false;
@@ -1091,9 +1139,10 @@ impl<'c, 'r> ViewCompiler<'c, 'r> {
                 decodable = true;
             } else {
                 // Rank-1 slice: a constant stride between consecutive elements.
-                let stride = elements[1].2 - first_offset;
-                let affine = stride >= occupied as u64
-                    && elements[2..].windows(2).all(|pair| pair[1].2 - pair[0].2 == stride);
+                let stride = elements[1].2.checked_sub(first_offset).ok_or_else(|| fail("descending register slice".to_owned()))?;
+                let affine = stride >= occupied as u64 && elements.windows(2).all(|pair| {
+                    pair[1].2.checked_sub(pair[0].2) == Some(stride)
+                });
                 if affine {
                     spec = FormulaArraySpec::affine(count, occupied, stride);
                     decodable = true;

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use register_framework::hlog::{self, LogLevel};
 use register_framework::{
-    address_space, at, entity, map_index, reg_access_fields, reg_device, reg_dump, reg_entity, repeat, space, view,
+    address_space, at, map_index, reg_access_fields, reg_device, reg_dump, reg_entity, repeat, space, view,
     Access, EntityBundle, EntityBundleInfo, EntityRef, IdentityRemapMode, IdentityResolveRequest, LayoutDetail,
     RegAccessInfo, RegData, RegDesc, RegDump, RegDumpField, RegDumpFields, RegMemTxResult, RegScope,
     RegTransactionKind, RegView, RegisterBank, RegisterMap, RegisterRaw, RegisterValue, ResetScope, ResetScopeKind,

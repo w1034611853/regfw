@@ -1,22 +1,21 @@
 //! Register entities: stable storage, metadata, behaviors and typed handles
 //! (C++ `src/internal/entity_state.hpp`, `src/runtime/handles.cpp`).
 //!
-//! Entities live in a chunked arena inside the heap-allocated `MapCore` and
-//! never move. All mutable state sits behind `UnsafeCell` and is reached
-//! through raw pointers, so no `&mut` into an entity or its storage is alive
-//! while a user callback runs.
+//! Entities live in a chunked arena inside `MapCore` and never move. Values
+//! use cells, transaction borrows never cross user code, and configuration
+//! cells are frozen while dispatch is active or after finalization.
 
-use std::cell::UnsafeCell;
+use std::any::TypeId;
+use std::cell::{Cell, UnsafeCell};
 use std::fmt::Write as _;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
-use std::ptr;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::access_info::{
     MappedIndexSite, RegAccessInfo, ScalarAccessFrame, ScalarReadContext, TypedRegAccessInfo,
 };
-use crate::behavior::{self, Access, AccessRule, RegInit};
+use crate::behavior::{self, Access, AccessRule, RegInit, WideAccessRule};
 use crate::dsl::FieldDesc;
 use crate::callback::{
     ConditionCallback, CtxPtr, EventCallback, IndexResolverCallback, ScalarReadBehavior,
@@ -69,6 +68,27 @@ impl EntityArena {
         self.len
     }
 
+    pub(crate) fn get(&self, index: u32) -> Option<&EntityState> {
+        let index = index as usize;
+        (index < self.len).then(|| {
+            // SAFETY: every slot below `len` holds a live entity.
+            unsafe { &*self.chunks[index / CHUNK][index % CHUNK].get().cast::<EntityState>() }
+        })
+    }
+
+    pub(crate) fn get_mut(&mut self, index: u32) -> Option<&mut EntityState> {
+        let index = index as usize;
+        if index >= self.len {
+            return None;
+        }
+        // SAFETY: `&mut self` exclusively borrows the arena and the slot is live.
+        Some(unsafe { &mut *self.chunks[index / CHUNK][index % CHUNK].get().cast::<EntityState>() })
+    }
+
+    pub(crate) fn node(&self, index: u32) -> Option<NodePtr> {
+        self.get(index).map(|node| node as *const EntityState as NodePtr)
+    }
+
     /// Drops the entities pushed after the first `len`.
     pub(crate) fn truncate(&mut self, len: usize) {
         while self.len > len {
@@ -115,6 +135,7 @@ impl Drop for EntityArena {
 // ---------------------------------------------------------------------------
 
 /// In-flight read/write state of one register element.
+#[derive(Clone)]
 pub(crate) struct TransactionState {
     /// Snapshot of a multi-beat read, or the value latched for the next beat.
     pub snapshot: WideRegData,
@@ -171,6 +192,7 @@ pub struct RegDesc {
     pub access: Access,
     /// Mixed behavior rules; they replace `access` when non-empty.
     pub rules: &'static [AccessRule],
+    pub wide_rules: &'static [WideAccessRule],
     pub reset: RegInit,
     pub writable_mask: RegInit,
     pub reset_domains: ResetDomains,
@@ -196,6 +218,7 @@ impl RegDesc {
         rank: 0,
         access: Access::Rw,
         rules: &[],
+        wide_rules: &[],
         reset: RegInit::ZERO,
         writable_mask: RegInit::ALL,
         reset_domains: ResetDomains::STANDARD,
@@ -247,6 +270,11 @@ impl RegDesc {
 
     pub const fn mixed(mut self, rules: &'static [AccessRule]) -> Self {
         self.rules = rules;
+        self
+    }
+
+    pub const fn mixed_wide(mut self, rules: &'static [WideAccessRule]) -> Self {
+        self.wide_rules = rules;
         self
     }
 
@@ -462,6 +490,7 @@ pub(crate) struct WideCustomBehavior {
 
 /// Data only wide registers (above 64 bits) carry.
 pub(crate) struct WideNode {
+    pub rules: Option<Box<[WideAccessRule]>>,
     pub writable_mask: WideRegData,
     pub reset_value: WideRegData,
     pub custom: Option<Box<WideCustomBehavior>>,
@@ -470,19 +499,23 @@ pub(crate) struct WideNode {
     pub on_read_complete: Option<WideEventCallback>,
 }
 
+pub(crate) struct EntityCallbacks {
+    pub custom: Option<Box<CustomBehavior>>,
+    pub read: Option<ScalarReadSource>,
+    pub on_write: Option<EventCallback>,
+    pub on_read_complete: Option<EventCallback>,
+}
+
 /// Runtime state of one register; its array elements share it.
 pub(crate) struct EntityState {
     // Written on the MMIO path.
-    /// Owns the element storage; accesses go through the cached `scalar_data`.
-    #[allow(dead_code)]
-    pub(crate) storage: UnsafeCell<Box<[u64]>>,
-    /// Byte 0 of element 0; elements are `scalar_stride` bytes apart.
-    pub(crate) scalar_data: *mut u8,
+    /// Element storage; each word is independently mutable during serialized access.
+    pub(crate) storage: Box<[Cell<u64>]>,
     /// Sorted `(element, state)` of the elements with in-flight multi-beat state.
     /// Allocated when the first multi-beat transaction starts.
     pub(crate) transactions: UnsafeCell<Vec<(u32, TransactionState)>>,
+    pub(crate) generation: Cell<u64>,
     // Immutable after creation.
-    pub(crate) scalar_stride: u32,
     pub(crate) value_bytes: u32,
     pub(crate) value_bits: u32,
     pub(crate) writable_mask: RegData,
@@ -499,19 +532,15 @@ pub(crate) struct EntityState {
     pub(crate) log_policy: LogPolicy,
     pub(crate) snapshot: SnapshotMeta,
     pub(crate) instance: Option<u32>,
-    pub(crate) owner: *mut MapCore,
     pub(crate) id: u32,
     pub(crate) name: String,
     pub(crate) layout: RegViewLayout,
     // Frozen at finish.
     pub(crate) builtin: Access,
     pub(crate) rules: Option<Box<[AccessRule]>>,
-    pub(crate) custom: Option<Box<CustomBehavior>>,
-    /// Owned by the entity; null for registers of 64 bits or less.
-    pub(crate) wide: *mut WideNode,
-    pub(crate) read: Option<ScalarReadSource>,
-    pub(crate) on_write: Option<EventCallback>,
-    pub(crate) on_read_complete: Option<EventCallback>,
+    pub(crate) callbacks: UnsafeCell<EntityCallbacks>,
+    /// Owned by the entity; empty for registers of 64 bits or less.
+    pub(crate) wide: Option<Box<UnsafeCell<WideNode>>>,
     pub(crate) single_index: Option<Box<SingleIndexPlan>>,
     pub(crate) derivations: Vec<Derivation>,
     /// Native access size served by the fast path: 1, 2 or 4; 0 when none.
@@ -522,15 +551,6 @@ pub(crate) struct EntityState {
 
 fn overflow() -> Error {
     Error::configuration("register address overflow")
-}
-
-impl Drop for EntityState {
-    fn drop(&mut self) {
-        if !self.wide.is_null() {
-            // SAFETY: `wide` was created by `Box::into_raw` and dropped once here.
-            unsafe { drop(Box::from_raw(self.wide)) };
-        }
-    }
 }
 
 /// # Safety
@@ -546,7 +566,6 @@ impl EntityState {
         name: String,
         instance: Option<u32>,
         default_scope: ResetScope,
-        owner: *mut MapCore,
         id: u32,
         map_size: u64,
     ) -> Result<Self, Error> {
@@ -579,6 +598,10 @@ impl EntityState {
             return Err(Error::configuration("register stride must be 4-byte aligned"));
         }
         behavior::validate_mixed(spec.rules)?;
+        behavior::validate_wide_mixed(spec.wide_rules)?;
+        if !spec.wide_rules.is_empty() && !wide {
+            return Err(Error::configuration("wide behavior rules require a wide register"));
+        }
 
         let count = count as u32;
         let mut full_dims = [1; MAX_REG_DIMS];
@@ -637,11 +660,9 @@ impl EntityState {
                 words[element * limbs..(element + 1) * limbs].copy_from_slice(&reset_wide.words()[..limbs]);
             }
         }
-        let mut words = words.into_boxed_slice();
-        let scalar_data = <[u64]>::as_mut_ptr(&mut words).cast::<u8>();
-        let storage = UnsafeCell::new(words);
+        let storage = words.into_iter().map(Cell::new).collect::<Vec<_>>().into_boxed_slice();
 
-        let (rules, builtin) = if spec.rules.is_empty() {
+        let (rules, builtin) = if spec.rules.is_empty() && spec.wide_rules.is_empty() {
             (None, spec.access)
         } else {
             (Some(Box::from(spec.rules)), Access::Rw)
@@ -652,7 +673,10 @@ impl EntityState {
             TransactionPolicy::INDEPENDENT
         });
         let stable_id = if spec.stable_id.is_empty() {
-            name.clone()
+            match instance.filter(|_| !name.contains('[')) {
+                Some(instance) => format!("{name}[{instance}]"),
+                None => name.clone(),
+            }
         } else {
             spec.stable_id.to_owned()
         };
@@ -665,21 +689,19 @@ impl EntityState {
             layout_scope: usize::MAX,
             display_name: name.clone(),
         };
-        let wide = wide.then(|| {
-            Box::into_raw(Box::new(WideNode {
-                writable_mask: mask_wide,
-                reset_value: reset_wide,
-                custom: None,
-                read: None,
-                on_write: None,
-                on_read_complete: None,
-            }))
-        });
+        let wide = wide.then(|| Box::new(UnsafeCell::new(WideNode {
+            rules: (!spec.wide_rules.is_empty()).then(|| Box::from(spec.wide_rules)),
+            writable_mask: mask_wide,
+            reset_value: reset_wide,
+            custom: None,
+            read: None,
+            on_write: None,
+            on_read_complete: None,
+        })));
         Ok(Self {
             storage,
-            scalar_data,
             transactions: UnsafeCell::new(Vec::new()),
-            scalar_stride: (limbs * 8) as u32,
+            generation: Cell::new(0),
             value_bytes,
             value_bits: bits,
             writable_mask: mask_wide.low_u64() & value_mask,
@@ -699,17 +721,18 @@ impl EntityState {
                 kind: spec.snapshot,
             },
             instance,
-            owner,
             id,
             name,
             layout,
             builtin,
             rules,
-            custom: None,
-            wide: wide.unwrap_or(ptr::null_mut()),
-            read: None,
-            on_write: None,
-            on_read_complete: None,
+            callbacks: UnsafeCell::new(EntityCallbacks {
+                custom: None,
+                read: None,
+                on_write: None,
+                on_read_complete: None,
+            }),
+            wide,
             single_index: None,
             derivations: Vec::new(),
             fast_size: 0,
@@ -765,37 +788,47 @@ impl EntityState {
 
     #[inline(always)]
     pub(crate) fn wide(&self) -> Option<&WideNode> {
-        // SAFETY: `wide` is null or owned by this entity.
-        unsafe { self.wide.as_ref() }
+        // SAFETY: wide configuration is frozen before dispatch and never mutated through this reference.
+        self.wide.as_deref().map(|wide| unsafe { &*wide.get() })
     }
 
     #[inline(always)]
-    pub(crate) fn owner(&self) -> &MapCore {
-        // SAFETY: the owning map outlives every entity.
-        unsafe { &*self.owner }
+    pub(crate) fn callbacks(&self) -> &EntityCallbacks {
+        // SAFETY: callback configuration is frozen before dispatch.
+        unsafe { &*self.callbacks.get() }
+    }
+
+    #[inline(always)]
+    pub(crate) fn custom(&self) -> Option<&CustomBehavior> {
+        self.callbacks().custom.as_deref()
     }
 
     #[inline(always)]
     pub(crate) fn has_read(&self) -> bool {
-        self.read.is_some() || self.wide().is_some_and(|wide| wide.read.is_some())
+        self.callbacks().read.is_some() || self.wide().is_some_and(|wide| wide.read.is_some())
     }
 
     #[inline(always)]
     pub(crate) fn has_on_write(&self) -> bool {
-        self.on_write.is_some() || self.wide().is_some_and(|wide| wide.on_write.is_some())
+        self.callbacks().on_write.is_some() || self.wide().is_some_and(|wide| wide.on_write.is_some())
     }
 
     #[inline(always)]
     pub(crate) fn has_on_read_complete(&self) -> bool {
-        self.on_read_complete.is_some()
+        self.callbacks().on_read_complete.is_some()
             || self.wide().is_some_and(|wide| wide.on_read_complete.is_some())
     }
 
     #[inline(always)]
     pub(crate) fn is_builtin(&self) -> bool {
         self.rules.is_none()
-            && self.custom.is_none()
-            && self.wide().is_none_or(|wide| wide.custom.is_none())
+            && self.custom().is_none()
+            && self.wide().is_none_or(|wide| wide.custom.is_none() && wide.rules.is_none())
+    }
+
+    #[inline(always)]
+    pub(crate) fn plain_ro(&self) -> bool {
+        self.is_builtin() && self.builtin == Access::Ro
     }
 
     // ---- shape ----
@@ -868,67 +901,38 @@ impl EntityState {
     // ---- storage ----
 
     #[inline(always)]
+    fn storage_word(&self, index: u32, word: usize) -> &Cell<u64> {
+        &self.storage[index as usize * self.limbs() + word]
+    }
+
+    #[inline(always)]
     pub(crate) fn read_scalar(&self, index: u32) -> RegData {
-        // SAFETY: element `index` lies inside this entity's storage.
-        unsafe {
-            let p = self
-                .scalar_data
-                .add(index as usize * self.scalar_stride as usize);
-            match self.value_bytes {
-                1 => *p as RegData,
-                2 => (p as *const u16).read_unaligned() as RegData,
-                4 => (p as *const u32).read_unaligned() as RegData,
-                _ => (p as *const RegData).read_unaligned(),
-            }
-        }
+        self.storage_word(index, 0).get() & self.value_mask()
     }
 
     #[inline(always)]
     pub(crate) fn write_scalar(&self, index: u32, value: RegData) {
-        // SAFETY: element `index` lies inside this entity's storage.
-        unsafe {
-            let p = self
-                .scalar_data
-                .add(index as usize * self.scalar_stride as usize);
-            match self.value_bytes {
-                1 => *p = value as u8,
-                2 => (p as *mut u16).write_unaligned(value as u16),
-                4 => (p as *mut u32).write_unaligned(value as u32),
-                _ => (p as *mut RegData).write_unaligned(value),
-            }
-        }
+        self.storage_word(index, 0).set(value & self.value_mask());
     }
 
     /// Low `self.limbs()` words of an element; higher words of `out` stay clear.
     pub(crate) fn read_wide(&self, index: u32, out: &mut WideRegData) {
         *out = WideRegData::ZERO;
-        // SAFETY: the first `limbs` words of element `index` are initialized.
-        unsafe {
-            let source = self
-                .scalar_data
-                .add(index as usize * self.scalar_stride as usize)
-                .cast::<RegData>();
-            for i in 0..self.limbs() {
-                out.set_word(i, source.add(i).read());
-            }
+        for i in 0..self.limbs() {
+            out.set_word(i, self.storage_word(index, i).get());
         }
     }
 
     pub(crate) fn write_wide(&self, index: u32, value: &WideRegData) {
-        // SAFETY: `limbs` words of element `index` are writable.
-        unsafe {
-            let target = self
-                .scalar_data
-                .add(index as usize * self.scalar_stride as usize)
-                .cast::<RegData>();
-            for i in 0..self.limbs() {
-                target.add(i).write(value.word(i));
-            }
+        let mask = WideRegData::mask(self.value_bits);
+        for i in 0..self.limbs() {
+            self.storage_word(index, i).set(value.word(i) & mask.word(i));
         }
     }
 
     /// Restores the reset value of every element and drops in-flight transactions.
     pub(crate) fn reset(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
         for index in 0..self.count {
             match self.wide() {
                 Some(wide) => self.write_wide(index, &wide.reset_value),
@@ -939,10 +943,8 @@ impl EntityState {
         unsafe { (*self.transactions.get()).clear() }
     }
 
-    /// State slot of element `index`, created on demand. The pointer belongs to
-    /// the calling access step; fetch it again after any user callback.
-    pub(crate) fn transaction_slot(&self, index: u32) -> *mut TransactionState {
-        // SAFETY: accesses are serialized and no reference into the list outlives this call.
+    pub(crate) fn update_transaction<R>(&self, index: u32, f: impl FnOnce(&mut TransactionState) -> R) -> R {
+        // SAFETY: the closure runs synchronously and never invokes user code.
         let slots = unsafe { &mut *self.transactions.get() };
         let position = match slots.binary_search_by_key(&index, |slot| slot.0) {
             Ok(position) => position,
@@ -951,8 +953,20 @@ impl EntityState {
                 position
             }
         };
-        // SAFETY: `position` is a valid index into `slots`.
-        unsafe { ptr::addr_of_mut!((*slots.as_mut_ptr().add(position)).1) }
+        f(&mut slots[position].1)
+    }
+
+    pub(crate) fn transaction_state(&self, index: u32) -> Option<TransactionState> {
+        // SAFETY: the cloned state does not borrow the transaction vector.
+        let slots = unsafe { &*self.transactions.get() };
+        slots.binary_search_by_key(&index, |slot| slot.0).ok().map(|position| slots[position].1.clone())
+    }
+
+    pub(crate) fn clear_write_pending(&self, index: u32) {
+        self.update_transaction(index, |state| {
+            state.write_pending = WideRegData::ZERO;
+            state.write_mask = WideRegData::ZERO;
+        });
     }
 
     /// Removes the state of element `index` once it holds nothing in flight.
@@ -1253,30 +1267,39 @@ fn already_registered(name: &str, callback: &str) -> Error {
 // Typed handle
 // ---------------------------------------------------------------------------
 
-/// Typed handle to a register, or to one element of it. 16 bytes, owns nothing.
+/// Typed, single-threaded handle to a register or one of its elements.
+/// Cloning is cheap; every operation validates that its creating map is alive.
 ///
-/// Copy it freely. The map that created it must stay alive and (for callback
-/// registration) not be finished. The handle is `Send + Sync` only because QEMU
-/// devices are; all access to one map must stay serialized.
+/// ```compile_fail
+/// use register_framework::RegView;
+/// fn assert_send<T: Send>() {}
+/// assert_send::<RegView<u32>>();
+/// ```
+///
+/// ```compile_fail
+/// use register_framework::RegView;
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<RegView<u32>>();
+/// ```
 pub struct RegView<T: RegisterValue, Ctx: 'static = (), const RANK: usize = 0> {
-    node: NodePtr,
+    owner: Weak<MapCore>,
+    entity: u32,
     base_index: u32,
     count: u32,
-    marker: PhantomData<fn() -> (T, Ctx)>,
+    marker: PhantomData<fn(T, Ctx) -> (T, Ctx)>,
 }
-
-// SAFETY: a handle only borrows a map; the device contract serializes all access.
-unsafe impl<T: RegisterValue, Ctx, const RANK: usize> Send for RegView<T, Ctx, RANK> {}
-// SAFETY: as above.
-unsafe impl<T: RegisterValue, Ctx, const RANK: usize> Sync for RegView<T, Ctx, RANK> {}
 
 impl<T: RegisterValue, Ctx, const RANK: usize> Clone for RegView<T, Ctx, RANK> {
-    #[inline(always)]
     fn clone(&self) -> Self {
-        *self
+        Self {
+            owner: self.owner.clone(),
+            entity: self.entity,
+            base_index: self.base_index,
+            count: self.count,
+            marker: PhantomData,
+        }
     }
 }
-impl<T: RegisterValue, Ctx, const RANK: usize> Copy for RegView<T, Ctx, RANK> {}
 
 #[cold]
 #[inline(never)]
@@ -1291,32 +1314,68 @@ fn rank_mismatch() -> ! {
 }
 
 impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
-    /// Adopt the whole entity at `node`.
-    ///
-    /// # Safety
-    /// `node` must belong to a live map and hold values of type `T` with rank `RANK`.
-    #[inline(always)]
-    pub(crate) unsafe fn from_node(node: NodePtr) -> Self {
+    pub(crate) fn from_node(owner: &Rc<MapCore>, node: NodePtr) -> Self {
+        let register = crate::decoder::entity(node);
         Self {
-            node,
+            owner: Rc::downgrade(owner),
+            entity: register.id,
             base_index: 0,
-            count: (*node).element_count(),
+            count: register.element_count(),
             marker: PhantomData,
         }
     }
 
-    /// Adopts the whole register `node` was created for. `reg_entity!` checks
-    /// the register's type where it is declared; this re-checks its width and
-    /// rank.
+    /// Adopts the whole register `node` was created for, checking its owner,
+    /// context, value representation, width and rank in every build.
     #[doc(hidden)]
-    #[inline(always)]
     pub fn adopt(node: crate::view::EntityRef) -> Self {
-        // SAFETY: an `EntityRef` comes from a live map.
-        let register = unsafe { &*node.node };
-        debug_assert_eq!(register.value_bits as usize, T::BITS, "register type width differs from its descriptor");
-        debug_assert_eq!(register.rank as usize, RANK, "register rank differs from its descriptor");
-        // SAFETY: as `from_node`.
-        unsafe { Self::from_node(node.node) }
+        let owner = node.owner.upgrade().unwrap_or_else(|| panic!("register handle expired"));
+        let register = owner.arena.get(node.entity).unwrap_or_else(|| panic!("register handle expired"));
+        let view = Self {
+            owner: Rc::downgrade(&owner),
+            entity: node.entity,
+            base_index: 0,
+            count: register.element_count(),
+            marker: PhantomData,
+        };
+        view.validate(&owner, register).unwrap_or_else(|error| panic!("{error}"));
+        view
+    }
+
+    fn validate(&self, core: &MapCore, register: &EntityState) -> Result<(), Error> {
+        if core.context_type != TypeId::of::<Ctx>()
+            || T::BITS != <T::Raw as RegisterRaw>::BITS
+            || register.value_bits as usize != T::BITS
+            || register.rank as usize != RANK
+            || register.is_wide() != (<T::Raw as RegisterRaw>::BITS > 64)
+        {
+            return Err(Error::configuration("typed handle does not match register context, rank, or storage"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn owner(&self) -> &Weak<MapCore> {
+        &self.owner
+    }
+
+    pub(crate) fn entity_index(&self) -> u32 {
+        self.entity
+    }
+
+    pub(crate) fn live(&self) -> Result<Rc<MapCore>, Error> {
+        self.owner.upgrade().ok_or_else(|| Error::new(ErrorKind::Access, "register handle expired"))
+    }
+
+    pub(crate) fn entity_in<'a>(&self, core: &'a MapCore) -> Result<&'a EntityState, Error> {
+        let register = core.arena.get(self.entity).ok_or_else(|| Error::new(ErrorKind::Access, "register handle expired"))?;
+        self.validate(core, register)?;
+        Ok(register)
+    }
+
+    fn with_entity<R>(&self, f: impl FnOnce(&MapCore, &EntityState) -> R) -> R {
+        let core = self.live().unwrap_or_else(|error| panic!("{error}"));
+        let register = self.entity_in(&core).unwrap_or_else(|error| panic!("{error}"));
+        f(&core, register)
     }
 
     #[inline(always)]
@@ -1330,17 +1389,12 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
         self.count
     }
 
-    pub(crate) fn node(&self) -> NodePtr {
-        self.node
-    }
-
     /// Value width in bits.
     pub const WIDTH_BITS: usize = T::BITS;
 
-    /// True for a handle of a live map. A handle never becomes unbound on its own.
-    #[inline(always)]
+    /// True while the map that created this handle is alive.
     pub fn is_alive(&self) -> bool {
-        !self.node.is_null()
+        self.owner.upgrade().is_some_and(|core| core.arena.get(self.entity).is_some())
     }
 
     /// Number of elements this handle spans.
@@ -1350,8 +1404,7 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
     }
 
     pub fn rank(&self) -> usize {
-        // SAFETY: handles come from a live map.
-        unsafe { (*self.node).rank as usize }
+        self.with_entity(|_, node| node.rank as usize)
     }
 
     // ---- element selection ----
@@ -1368,18 +1421,19 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
 
     /// Element at `coords`, one coordinate per dimension.
     pub fn at_nd(&self, coords: &[usize]) -> Self {
-        // SAFETY: handles come from a live map.
-        let node = unsafe { &*self.node };
-        if node.rank as usize != coords.len() {
-            rank_mismatch();
-        }
-        let mut linear = 0;
-        for (d, &c) in coords.iter().enumerate() {
-            if c >= node.dims[d] as usize {
-                element_out_of_range();
+        let linear = self.with_entity(|_, node| {
+            if node.rank as usize != coords.len() {
+                rank_mismatch();
             }
-            linear = linear * node.dims[d] as usize + c;
-        }
+            let mut linear = 0;
+            for (d, &c) in coords.iter().enumerate() {
+                if c >= node.dims[d] as usize {
+                    element_out_of_range();
+                }
+                linear = linear * node.dims[d] as usize + c;
+            }
+            linear
+        });
         self.element(linear)
     }
 
@@ -1390,23 +1444,25 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
 
     /// Element selected by a typed index; it must match the register shape.
     pub fn at_index(&self, index: &TypedRegElementIndex<RANK>) -> Self {
-        // SAFETY: handles come from a live map.
-        let node = unsafe { &*self.node };
-        let raw = index.raw;
-        if raw.rank() != node.rank as usize || node.index(raw.linear()) != *raw {
-            element_out_of_range();
-        }
-        self.element(raw.linear() as usize)
+        self.with_entity(|_, node| {
+            let raw = index.raw;
+            if raw.rank() != node.rank as usize || node.index(raw.linear()) != *raw {
+                element_out_of_range();
+            }
+        });
+        self.element(index.raw.linear() as usize)
     }
 
     /// Rank 1 slice `[offset, offset + count)`; `None` runs to the end.
     pub fn subspan(&self, offset: usize, count: Option<usize>) -> Self {
-        let extent = count.unwrap_or(self.count as usize - offset);
-        if offset > self.count as usize || extent > self.count as usize - offset {
+        let remaining = (self.count as usize).checked_sub(offset).unwrap_or_else(|| element_out_of_range());
+        let extent = count.unwrap_or(remaining);
+        if extent > remaining {
             element_out_of_range();
         }
         Self {
-            node: self.node,
+            owner: self.owner.clone(),
+            entity: self.entity,
             base_index: self.base_index + offset as u32,
             count: extent as u32,
             marker: PhantomData,
@@ -1418,7 +1474,8 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
             element_out_of_range();
         }
         Self {
-            node: self.node,
+            owner: self.owner.clone(),
+            entity: self.entity,
             base_index: linear as u32,
             count: 1,
             marker: PhantomData,
@@ -1427,34 +1484,34 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
 
     // ---- values (direct storage access: no behavior, no callbacks) ----
 
-    fn checked_entity(&self) -> &EntityState {
+    /// Raw value of the first element of this handle.
+    pub fn raw(&self) -> T::Raw {
         if self.count == 0 {
             element_out_of_range();
         }
-        // SAFETY: handles come from a live map.
-        unsafe { &*self.node }
-    }
-
-    /// Raw value of the first element of this handle.
-    pub fn raw(&self) -> T::Raw {
-        let (node, index) = (self.checked_entity(), self.base_index);
-        if <T::Raw as RegisterRaw>::BITS > 64 {
-            let mut wide = WideRegData::ZERO;
-            node.read_wide(index, &mut wide);
-            T::Raw::from_wide(&wide)
-        } else {
-            T::Raw::from_reg_data(node.read_scalar(index))
-        }
+        self.with_entity(|_, node| {
+            if <T::Raw as RegisterRaw>::BITS > 64 {
+                let mut wide = WideRegData::ZERO;
+                node.read_wide(self.base_index, &mut wide);
+                T::Raw::from_wide(&wide)
+            } else {
+                T::Raw::from_reg_data(node.read_scalar(self.base_index))
+            }
+        })
     }
 
     /// Stores a raw value into the first element of this handle.
     pub fn set_raw(&self, value: T::Raw) {
-        let (node, index) = (self.checked_entity(), self.base_index);
-        if <T::Raw as RegisterRaw>::BITS > 64 {
-            node.write_wide(index, &value.into_wide());
-        } else {
-            node.write_scalar(index, value.into_reg_data());
+        if self.count == 0 {
+            element_out_of_range();
         }
+        self.with_entity(|_, node| {
+            if <T::Raw as RegisterRaw>::BITS > 64 {
+                node.write_wide(self.base_index, &value.into_wide());
+            } else {
+                node.write_scalar(self.base_index, value.into_reg_data());
+            }
+        });
     }
 
     /// Reads the first element of this handle.
@@ -1481,24 +1538,24 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
 
     /// Restores the reset value of the whole register and drops in-flight transactions.
     pub fn reset(&self) {
-        // SAFETY: handles come from a live map.
-        unsafe { (*self.node).reset() }
+        self.with_entity(|_, node| node.reset());
     }
 
     /// Register name with the element coordinates, e.g. `QUEUE[1][2]`.
     pub fn diagnostic_name(&self) -> String {
-        // SAFETY: handles come from a live map.
-        let node = unsafe { &*self.node };
-        if self.count == 0 {
-            return format!("{}[empty]", node.name);
-        }
-        node.element_name(self.base_index)
+        self.with_entity(|_, node| {
+            if self.count == 0 {
+                format!("{}[empty]", node.name)
+            } else {
+                node.element_name(self.base_index)
+            }
+        })
     }
 
     /// Mapped address of the first element. Views must have been installed.
     pub fn address(&self) -> Result<u64, Error> {
-        // SAFETY: handles come from a live map.
-        let node = unsafe { &*self.node };
+        let core = self.live()?;
+        let node = self.entity_in(&core)?;
         if self.count == 0 {
             return Err(Error::new(ErrorKind::Access, "empty register view has no address"));
         }
@@ -1510,19 +1567,19 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
     }
 
     pub fn metadata(&self) -> RegisterMetadata {
-        self.checked_entity().metadata()
+        self.with_entity(|_, node| node.metadata())
     }
 
     pub fn has_on_read(&self) -> bool {
-        self.checked_entity().has_read()
+        self.with_entity(|_, node| node.has_read())
     }
 
     pub fn has_on_write(&self) -> bool {
-        self.checked_entity().has_on_write()
+        self.with_entity(|_, node| node.has_on_write())
     }
 
     pub fn has_on_read_complete(&self) -> bool {
-        self.checked_entity().has_on_read_complete()
+        self.with_entity(|_, node| node.has_on_read_complete())
     }
 
     // ---- on_read ----
@@ -1621,19 +1678,19 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
         A: 'static + for<'i> Fn(&F, &mut Ctx, T, Info<'i, RANK>) -> R,
         B: 'static + for<'f> Fn(&F, &mut Ctx, T, Frame<'f>) -> R,
     {
-        // SAFETY: handles come from a live map.
-        let node = unsafe { &*self.node };
-        node.owner().mutable_bindings()?;
+        let core = self.live()?;
+        let node = self.entity_in(&core)?;
+        core.mutable_bindings()?;
         if node.has_read() {
             return Err(already_registered(&node.name, "on_read"));
         }
-        // SAFETY: bindings are still mutable and this step is exclusive.
+        // SAFETY: dispatch has not started, so no callback reference is live.
         unsafe {
             if <T::Raw as RegisterRaw>::BITS > 64 {
-                (*(*self.node).wide).read =
+                (*node.wide.as_deref().expect("wide storage").get()).read =
                     Some(make_wide_read_source::<T, Ctx, RANK, F, A, R>(f, via_info));
             } else {
-                (*self.node).read =
+                (*node.callbacks.get()).read =
                     Some(make_read_source::<T, Ctx, RANK, F, A, B, R>(f, via_info, via_frame));
             }
         }
@@ -1778,9 +1835,9 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
         A: 'static + for<'i> Fn(&F, &mut Ctx, T, Info<'i, RANK>) -> R,
         B: 'static + for<'f> Fn(&F, &mut Ctx, T, Frame<'f>) -> R,
     {
-        // SAFETY: handles come from a live map.
-        let node = unsafe { &*self.node };
-        node.owner().mutable_bindings()?;
+        let core = self.live()?;
+        let node = self.entity_in(&core)?;
+        core.mutable_bindings()?;
         let taken = if read_complete {
             node.has_on_read_complete()
         } else {
@@ -1789,22 +1846,21 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
         if taken {
             return Err(already_registered(&node.name, what));
         }
-        // SAFETY: bindings are still mutable and this step is exclusive.
+        // SAFETY: dispatch has not started, so no callback reference is live.
         unsafe {
-            let wide = (*self.node).wide;
-            if wide.is_null() {
-                let callback = make_event_callback::<T, Ctx, RANK, F, A, B, R>(f, via_info, via_frame);
-                if read_complete {
-                    (*self.node).on_read_complete = Some(callback);
-                } else {
-                    (*self.node).on_write = Some(callback);
-                }
-            } else {
+            if let Some(wide) = &node.wide {
                 let callback = make_wide_event_callback::<T, Ctx, RANK, F, A, R>(f, via_info);
                 if read_complete {
-                    (*wide).on_read_complete = Some(callback);
+                    (*wide.get()).on_read_complete = Some(callback);
                 } else {
-                    (*wide).on_write = Some(callback);
+                    (*wide.get()).on_write = Some(callback);
+                }
+            } else {
+                let callback = make_event_callback::<T, Ctx, RANK, F, A, B, R>(f, via_info, via_frame);
+                if read_complete {
+                    (*node.callbacks.get()).on_read_complete = Some(callback);
+                } else {
+                    (*node.callbacks.get()).on_write = Some(callback);
                 }
             }
         }
@@ -1823,9 +1879,11 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
         R: Fn(&mut Ctx, &mut RegData, RegData) -> RegData + 'static,
     {
         self.check_custom(false)?;
-        // SAFETY: bindings are still mutable and this step is exclusive.
+        let core = self.live()?;
+        let node = self.entity_in(&core)?;
+        // SAFETY: dispatch has not started and custom behavior is not already installed.
         unsafe {
-            (*self.node).custom = Some(Box::new(CustomBehavior {
+            (*node.callbacks.get()).custom = Some(Box::new(CustomBehavior {
                 write: ScalarWriteBehavior::new(write, custom_write::<Ctx, W>),
                 read: ScalarReadBehavior::new(read, custom_read::<Ctx, R>),
             }));
@@ -1840,9 +1898,11 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
         R: Fn(&mut Ctx, &mut WideRegData, &WideRegData) -> WideRegData + 'static,
     {
         self.check_custom(true)?;
-        // SAFETY: as `custom_behavior`.
+        let core = self.live()?;
+        let node = self.entity_in(&core)?;
+        // SAFETY: dispatch has not started and custom behavior is not already installed.
         unsafe {
-            (*(*self.node).wide).custom = Some(Box::new(WideCustomBehavior {
+            (*node.wide.as_deref().expect("wide storage").get()).custom = Some(Box::new(WideCustomBehavior {
                 write: WideWriteBehavior::new(write, wide_custom_write::<Ctx, W>),
                 read: WideReadBehavior::new(read, wide_custom_read::<Ctx, R>),
             }));
@@ -1851,11 +1911,14 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
     }
 
     fn check_custom(&self, wide: bool) -> Result<(), Error> {
-        // SAFETY: handles come from a live map.
-        let node = unsafe { &*self.node };
-        node.owner().mutable_bindings()?;
+        let core = self.live()?;
+        let node = self.entity_in(&core)?;
+        core.mutable_bindings()?;
         if (<T::Raw as RegisterRaw>::BITS > 64) != wide {
             return Err(Error::configuration("custom behavior width does not match the register"));
+        }
+        if node.custom().is_some() || node.wide().is_some_and(|node| node.custom.is_some()) {
+            return Err(already_registered(&node.name, "custom behavior"));
         }
         Ok(())
     }

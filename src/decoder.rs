@@ -36,16 +36,6 @@ pub(crate) fn entity<'a>(node: NodePtr) -> &'a EntityState {
     unsafe { &*node }
 }
 
-/// Mutably borrows an entity of a map that is being configured.
-///
-/// # Safety
-/// The map must be exclusively owned by the caller: no other reference to any
-/// of its entities may exist.
-#[inline(always)]
-pub(crate) unsafe fn entity_mut<'a>(node: NodePtr) -> &'a mut EntityState {
-    unsafe { &mut *node }
-}
-
 // ---------------------------------------------------------------------------
 // Declaration shapes
 // ---------------------------------------------------------------------------
@@ -1137,9 +1127,7 @@ impl FormulaDecoder {
                 if binding.linear as u64 + linear as u64 >= elements as u64 {
                     return Err(Error::configuration("prepared access: invalid array element"));
                 }
-                // The top 8-byte word of a register wider than 64 bits may
-                // extend past its value; the padding reads as zero.
-                let span = word_end(array.occupied);
+                let span = array.occupied;
                 for byte in (0..array.occupied).step_by(4) {
                     entries.push((
                         mount.base - base + offset + byte as u64,

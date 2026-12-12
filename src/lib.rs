@@ -32,7 +32,7 @@ mod wide_access;
 pub mod bitfield;
 
 pub use access_info::{RegAccessFieldSet, RegAccessInfo, StoredField, TypedRegAccessInfo};
-pub use behavior::{rule, Access, AccessRule, RegInit};
+pub use behavior::{rule, wide_rule, Access, AccessRule, RegInit, WideAccessRule};
 pub use bitfield::width_types::*;
 pub use diagnostics::{
     RegDump, RegDumpEntry, RegDumpField, RegDumpFieldDesc, RegDumpFieldTable, RegDumpFieldValue, RegDumpFields,

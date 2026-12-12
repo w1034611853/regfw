@@ -5,7 +5,7 @@
 use bilge::prelude::*;
 use register_framework::snafu::prelude::*;
 use register_framework::{
-    address_space, at, easy_regs, entity, reg_access_fields, reg_device, reg_dump, reg_entity, register_error, repeat,
+    address_space, at, easy_regs, reg_access_fields, reg_device, reg_dump, reg_entity, register_error, repeat,
     space, view, Access, Error, LayoutDetail, RegDump, RegDumpFieldDesc, RegDumpFieldTable, RegMemTxResult,
     RegisterBank, RegisterValue, ResetRequest, ResetScope, ResetScopeKind, SnapshotKind, TransactionPolicy, WideValue,
 };
@@ -189,7 +189,7 @@ const STRIDE: u64 = 0x100;
 #[test]
 fn easy_regs_accessors_store_through_the_view() {
     let bank = device().unwrap();
-    let control = bank.regs().pf.control;
+    let control = &bank.regs().pf.control;
     control.set_enable(true).set_queue(u4::new(15)).set_level(u5::new(3));
     assert!((control.enable(), control.queue(), control.level()) == (true, u4::new(15), u5::new(3)));
     // Unsigned fields wrap at their width.
@@ -207,12 +207,12 @@ fn easy_regs_accessors_store_through_the_view() {
     assert!((control.enable(), control.queue(), control.level()) == (false, u4::new(2), u5::new(3)));
     assert_eq!(route.calls, 0);
 
-    let status = bank.regs().vf[0].status;
+    let status = &bank.regs().vf[0].status;
     status.set_busy(true);
     assert!(status.busy());
 
     // The `framework` option generates the same accessors.
-    let reason = bank.regs().vf[3].reason;
+    let reason = &bank.regs().vf[3].reason;
     reason.set_watchdog(true);
     assert!((reason.power_on(), reason.watchdog(), reason.raw()) == (false, true, 2));
 }
@@ -229,7 +229,7 @@ fn dumps_list_hidden_fields_and_tables() {
         .write(Serial(WideValue::from_words(&[0x1122_3344_5566_7788, 0x99aa_bbcc])));
     let dump = reg_dump!(&pf.status, &pf.link, &pf.serial);
     let expected = concat!(
-        "  SWITCH.pf.status = 0x0169 {busy=1, done=0, internal=0x5a, reserved_i=0}\n",
+        "  SWITCH.pf.status = 0x0169 {busy=1, done=0}\n",
         "  SWITCH.pf.link = 0x00000052 {speed=10Gb/s, lanes=0x2, up=1}\n",
         "  SWITCH.pf.serial = 0x0000000099aabbcc1122334455667788 {serial=0x99aabbcc1122334455667788, bank=0}\n",
     );

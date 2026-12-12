@@ -116,11 +116,11 @@ impl<Ctx: 'static> Battery<Ctx> {
         };
         let inter = InterleavedRegs { m: map.create_reg::<WideValue<512>, 2>(reg("M", 0, 512).array(&[2, 3], &[0x180, 0x100]), None)? };
         let mut vf = Vec::new();
-        for _ in 0..4 {
+        for instance in 0..4 {
             // The logical index is the column of the table; a resolver maps it.
-            let table = map.create_reg::<u32, 2>(reg("TABLE", 0, 32).array(&[2, 4], &[16, 4]), None)?;
-            let rc = map.create_reg::<u32, 0>(reg("RC", 0x3c, 32).access(Access::Rc), None)?;
-            let stat = map.create_reg::<u32, 1>(reg("STAT", 0x80, 32).array(&[64], &[4]), None)?;
+            let table = map.create_reg::<u32, 2>(reg("TABLE", 0, 32).array(&[2, 4], &[16, 4]), Some(instance))?;
+            let rc = map.create_reg::<u32, 0>(reg("RC", 0x3c, 32).access(Access::Rc), Some(instance))?;
+            let stat = map.create_reg::<u32, 1>(reg("STAT", 0x80, 32).array(&[64], &[4]), Some(instance))?;
             let mut group = map.access_group("MAP")?;
             group = group.member(&table).coordinate(LOGICAL, 1);
             group = group.derive(map_index(PHYSICAL).from(LOGICAL).using_resolver(PHYSICAL));
@@ -534,7 +534,7 @@ impl_bundle!(Single<Ctx> value);
 fn a_higher_priority_scope_wins_the_overlap_whatever_its_depth() {
     let mut map = RegisterMap::<()>::new(0x10, "OVR").unwrap();
     let low = Single::new(&mut map, "X").unwrap();
-    let high = Single::new(&mut map, "X").unwrap();
+    let high = Single::new(&mut map, "Y").unwrap();
     let space = address_space("OVR")
         .map(&view("LOW", 0x10).map_entity(&low, 0, 0), 0, 0)
         // Three wrapping scopes around the register.
@@ -551,8 +551,8 @@ struct Bank<Ctx: 'static = ()> {
 }
 
 impl<Ctx: 'static> Bank<Ctx> {
-    fn new(map: &mut RegisterMap<Ctx>, access: Access) -> Result<Self, Error> {
-        Ok(Self { data: map.create_reg::<u32, 1>(RegDesc::new("DATA", 0, 32).array(&[64], &[4]).access(access), None)? })
+    fn new(map: &mut RegisterMap<Ctx>, access: Access, instance: Option<u32>) -> Result<Self, Error> {
+        Ok(Self { data: map.create_reg::<u32, 1>(RegDesc::new("DATA", 0, 32).array(&[64], &[4]).access(access), instance)? })
     }
 }
 
@@ -567,8 +567,8 @@ struct Mixed {
 /// Identity domain 19 routes two equal layouts to different banks.
 fn mixed_bank(finished: bool) -> Result<(RegisterMap<Mixed>, Bank<Mixed>, Bank<Mixed>), Error> {
     let mut map = RegisterMap::new(0x200, "MIXED")?;
-    let ordinary = Bank::new(&mut map, Access::Rw)?;
-    let status = Bank::new(&mut map, Access::W1c)?;
+    let ordinary = Bank::new(&mut map, Access::Rw, Some(0))?;
+    let status = Bank::new(&mut map, Access::W1c, Some(1))?;
     let space = address_space("MIXED").map_repeat(
         "VF",
         0,
@@ -612,8 +612,8 @@ struct RoutedTable<Ctx: 'static = ()> {
 }
 
 impl<Ctx: 'static> RoutedTable<Ctx> {
-    fn new(map: &mut RegisterMap<Ctx>) -> Result<Self, Error> {
-        let data = map.create_reg::<u32, 2>(RegDesc::new("DATA", 0x40, 32).array(&[4, 32], &[0xa0, 4]).mask(0x00ff_00ff), None)?;
+    fn new(map: &mut RegisterMap<Ctx>, instance: Option<u32>) -> Result<Self, Error> {
+        let data = map.create_reg::<u32, 2>(RegDesc::new("DATA", 0x40, 32).array(&[4, 32], &[0xa0, 4]).mask(0x00ff_00ff), instance)?;
         let mut group = map.access_group("INDEX")?;
         group = group.member(&data).coordinate(TABLE_LOGICAL, 1);
         group = group.derive(map_index(TABLE_PHYSICAL).from(TABLE_LOGICAL).using_resolver(TABLE_PHYSICAL));
@@ -640,8 +640,8 @@ struct Routed {
 fn routed_bank(overlay: bool, finish: bool) -> Result<(RegisterMap<Routed>, Vec<RoutedTable<Routed>>, Option<Single<Routed>>), Error> {
     let mut map = RegisterMap::<Routed>::new(common::SIZE, "TABLE_ROUTE")?;
     let mut vf = Vec::new();
-    for _ in 0..3 {
-        vf.push(RoutedTable::new(&mut map)?);
+    for instance in 0..3 {
+        vf.push(RoutedTable::new(&mut map, Some(instance))?);
     }
     let vfwin = |i: usize| {
         view("VF_REGS", 0x600)
@@ -763,8 +763,8 @@ macro_rules! registers {
         }
 
         impl<Ctx: 'static> $name<Ctx> {
-            fn new(map: &mut RegisterMap<Ctx>) -> Result<Self, Error> {
-                Ok(Self { $($field: map.create_reg::<u32, $rank>($desc, None)?,)+ })
+            fn new(map: &mut RegisterMap<Ctx>, instance: Option<u32>) -> Result<Self, Error> {
+                Ok(Self { $($field: map.create_reg::<u32, $rank>($desc, instance)?,)+ })
             }
         }
 
@@ -785,8 +785,8 @@ registers!(PartitionRegs { data[1] = RegDesc::new("DATA", 0, 32).array(&[64], &[
 #[test]
 fn overlapping_view_envelopes_with_disjoint_registers_are_legal() {
     let mut map = RegisterMap::<()>::new(0x400, "COORD").unwrap();
-    let a = CoordA::new(&mut map).unwrap();
-    let b = CoordB::new(&mut map).unwrap();
+    let a = CoordA::new(&mut map, None).unwrap();
+    let b = CoordB::new(&mut map, None).unwrap();
     // A covers [0x000,0x304); B covers [0x0f0,0x1f4). Their envelopes overlap,
     // but A{0,0x100,0x200,0x300}+4 and B{0xf0,0x1f0}+4 are disjoint.
     let space = address_space("COORD")
@@ -812,10 +812,10 @@ fn overlapping_view_envelopes_with_disjoint_registers_are_legal() {
 fn partitioned() -> (RegisterMap<()>, Vec<PartitionRegs<()>>, PartitionRegs<()>) {
     let mut map = RegisterMap::<()>::new(common::SIZE, "PARTITION_ROOT").unwrap();
     let mut vf = Vec::new();
-    for _ in 0..3 {
-        vf.push(PartitionRegs::new(&mut map).unwrap());
+    for instance in 0..3 {
+        vf.push(PartitionRegs::new(&mut map, Some(instance)).unwrap());
     }
-    let overlay = PartitionRegs::new(&mut map).unwrap();
+    let overlay = PartitionRegs::new(&mut map, Some(3)).unwrap();
     let vfwin = |i: usize| view("REGS", 0x400).map_entity(&vf[i], 0, 0);
     let mut root = view("PARTITIONS", 0x3000)
         .map_repeat("VF", 0x1000, repeat(3).stride(0x400), vfwin, 0)
@@ -869,9 +869,9 @@ fn reserves_of_one_entrance_do_not_mask_another() {
 #[test]
 fn one_table_serves_row_major_and_column_major_views() {
     let mut map = RegisterMap::<()>::new(0x4000, "GEOMETRY").unwrap();
-    let a = RowMajor::new(&mut map).unwrap();
-    let b = ColMajor::new(&mut map).unwrap();
-    let c = RowMajor::new(&mut map).unwrap();
+    let a = RowMajor::new(&mut map, Some(0)).unwrap();
+    let b = ColMajor::new(&mut map, Some(1)).unwrap();
+    let c = RowMajor::new(&mut map, Some(2)).unwrap();
     let space = address_space("GEOMETRY")
         .map(&view("A", 0x100).map_entity(&a, 0, 0), 0, 0)
         .map(&view("B", 0x100).map_entity(&b, 0, 0), 0x1000, 0)
@@ -919,8 +919,8 @@ fn a_reserve_is_placed_relative_to_its_view() {
 #[test]
 fn a_reserve_between_overlapping_views_shadows_exactly_one_register() {
     let mut map = RegisterMap::<()>::new(0x400, "PRUNE").unwrap();
-    let a = CoordA::new(&mut map).unwrap();
-    let b = CoordB::new(&mut map).unwrap();
+    let a = CoordA::new(&mut map, None).unwrap();
+    let b = CoordB::new(&mut map, None).unwrap();
     // The first mount ends after the second; a reserve near its end must not
     // be pruned using only the preceding mount's end.
     let space = address_space("PRUNE")
@@ -941,7 +941,7 @@ fn a_reserve_between_overlapping_views_shadows_exactly_one_register() {
 fn equal_priority_views_must_agree_and_a_reserve_shadows_a_register() {
     // One view mapped twice at one place exposes the same bytes twice.
     let mut map = RegisterMap::<()>::new(0x400, "TWICE").unwrap();
-    let regs = ShadowRegs::new(&mut map).unwrap();
+    let regs = ShadowRegs::new(&mut map, None).unwrap();
     let v = view("V", 0x400).map_entity(&regs, 0, 0);
     map.apply_layout(&address_space("TWICE").map(&v, 0, 0).map(&v, 0, 0)).unwrap();
     map.finish().unwrap();
@@ -951,8 +951,8 @@ fn equal_priority_views_must_agree_and_a_reserve_shadows_a_register() {
 
     // Two registers of equal priority at the same bytes disagree.
     let mut map = RegisterMap::<()>::new(0x400, "CONFLICT").unwrap();
-    let first = ShadowRegs::new(&mut map).unwrap();
-    let second = ShadowRegs::new(&mut map).unwrap();
+    let first = ShadowRegs::new(&mut map, None).unwrap();
+    let second = ShadowRegs::new(&mut map, None).unwrap();
     let space = address_space("CONFLICT")
         .map(&view("A", 0x400).map_entity(&first, 0, 0), 0, 0)
         .map(&view("B", 0x400).map_entity(&second, 0, 0), 0, 0);
@@ -968,7 +968,7 @@ fn equal_priority_views_must_agree_and_a_reserve_shadows_a_register() {
     // conflicts with it; only a higher-priority reserve shadows it.
     let shadow = |reserve: i32| {
         let mut map = RegisterMap::<()>::new(0x400, "SHADOW").unwrap();
-        let regs = ShadowRegs::new(&mut map).unwrap();
+        let regs = ShadowRegs::new(&mut map, None).unwrap();
         let inner = view("S", 0x400).map_entity(&regs, 0, 0).reserve(0x100, 0x100, reserve);
         map.apply_layout(&address_space("SHADOW").map(&inner, 0, 0))?;
         map.finish()?;
@@ -996,8 +996,8 @@ fn a_reserve_conflicts_with_every_register_it_covers_at_its_own_priority() {
     // The higher view shadows the register below it, but the reserve still
     // shares its bytes with a mount of its own priority.
     let mut map = RegisterMap::<()>::new(0x400, "PRIO_RESERVE").unwrap();
-    let low = ShadowRegs::new(&mut map).unwrap();
-    let high = ShadowRegs::new(&mut map).unwrap();
+    let low = ShadowRegs::new(&mut map, None).unwrap();
+    let high = ShadowRegs::new(&mut map, Some(1)).unwrap();
     let layout = |reserve: i32| {
         address_space("PRIO_RESERVE")
             .map(&view("LOW", 0x400).map_entity(&low, 0, 0), 0, 0)

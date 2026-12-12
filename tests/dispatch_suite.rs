@@ -37,12 +37,12 @@ struct Business<Ctx: 'static = ()> {
 }
 
 impl<Ctx: 'static> Business<Ctx> {
-    fn new(map: &mut RegisterMap<Ctx>) -> Result<Self, Error> {
+    fn new(map: &mut RegisterMap<Ctx>, instance: Option<u32>) -> Result<Self, Error> {
         Ok(Self {
-            queue: map.create_reg::<Word, 2>(RegDesc::new("QUEUE", 0, 32).array(&[2, 4], &[0x20, 4]), None)?,
-            pool_config: map.create_reg::<Word, 2>(RegDesc::new("POOL_CONFIG", 0x80, 32).array(&[2, 4], &[0x20, 4]), None)?,
-            unaffected: map.create_reg::<Word, 2>(RegDesc::new("UNAFFECTED", 0x100, 32).array(&[2, 4], &[0x20, 4]), None)?,
-            counter: map.create_reg::<Word, 1>(RegDesc::new("COUNTER", 0x180, 32).array(&[4], &[4]), None)?,
+            queue: map.create_reg::<Word, 2>(RegDesc::new("QUEUE", 0, 32).array(&[2, 4], &[0x20, 4]), instance)?,
+            pool_config: map.create_reg::<Word, 2>(RegDesc::new("POOL_CONFIG", 0x80, 32).array(&[2, 4], &[0x20, 4]), instance)?,
+            unaffected: map.create_reg::<Word, 2>(RegDesc::new("UNAFFECTED", 0x100, 32).array(&[2, 4], &[0x20, 4]), instance)?,
+            counter: map.create_reg::<Word, 1>(RegDesc::new("COUNTER", 0x180, 32).array(&[4], &[4]), instance)?,
         })
     }
 
@@ -95,11 +95,11 @@ struct IndexState {
 /// VF identity, every bank fitted with both index rules.
 fn index_device() -> Result<(RegisterMap<IndexState>, Business<IndexState>, Vec<Business<IndexState>>), Error> {
     let mut map = RegisterMap::<IndexState>::new(0x3000, "INDEX_MAPPING")?;
-    let pf = Business::new(&mut map)?;
+    let pf = Business::new(&mut map, Some(0))?;
     pf.install(&mut map)?;
     let mut vf = Vec::new();
-    for _ in 0..8 {
-        let bank = Business::new(&mut map)?;
+    for instance in 0..8 {
+        let bank = Business::new(&mut map, Some(instance + 1))?;
         bank.install(&mut map)?;
         vf.push(bank);
     }
@@ -130,7 +130,7 @@ fn index_rules_select_1d_and_2d_elements_and_pass_through_without_identity() {
         Ok((info.index_as(VL_POOL)? + 1) % 4)
     })
     .unwrap();
-    let queue = vf[6].queue;
+    let queue = vf[6].queue.clone();
     queue.on_write(move |ctx: &mut IndexState, _old: Word, info| {
         if !ctx.redirect {
             return;

@@ -2,7 +2,7 @@
 //! describe the address window, bind a callback, finish, then serve MMIO.
 
 use register_framework::{
-    address_space, at, entity, reg_device, reg_entity, view, Access, RegMemTxResult, RegisterBank, RegisterSpaceSpec,
+    address_space, at, reg_device, reg_entity, view, Access, RegMemTxResult, RegisterBank, RegisterSpaceSpec,
 };
 
 reg_entity! {

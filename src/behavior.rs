@@ -131,6 +131,27 @@ pub const fn rule(mask: RegData, behavior: Access) -> AccessRule {
     AccessRule { mask, behavior }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct WideAccessRule {
+    pub mask: &'static [u64],
+    pub behavior: Access,
+}
+
+pub const fn wide_rule(mask: &'static [u64], behavior: Access) -> WideAccessRule {
+    WideAccessRule { mask, behavior }
+}
+
+pub(crate) fn validate_wide_mixed(rules: &[WideAccessRule]) -> Result<(), Error> {
+    for (index, rule) in rules.iter().enumerate() {
+        for other in &rules[..index] {
+            if rule.mask.iter().zip(other.mask).any(|(a, b)| a & b != 0) {
+                return Err(Error::configuration("overlapping wide mixed behavior masks"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_mixed(rules: &[AccessRule]) -> Result<(), Error> {
     let mut covered = 0;
     for r in rules {
@@ -224,6 +245,48 @@ pub(crate) fn apply_wide_mixed_read(
         out.set_word(i, out.word(i) | (stored.word(i) & mask.word(i) & !covered.word(i)));
     }
     clear_tail(out, words);
+}
+
+pub(crate) fn apply_wide_rules_write(
+    rules: &[WideAccessRule],
+    out: &mut WideRegData,
+    current: &WideRegData,
+    value: &WideRegData,
+    mask: &WideRegData,
+    words: usize,
+) {
+    *out = *current;
+    for rule in rules {
+        for i in 0..words {
+            let m = mask.word(i) & rule.mask.get(i).copied().unwrap_or(0);
+            if m != 0 {
+                let v = apply_scalar_write(rule.behavior, current.word(i), value.word(i), m);
+                out.set_word(i, (out.word(i) & !m) | (v & m));
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_wide_rules_read(
+    rules: &[WideAccessRule],
+    stored: &mut WideRegData,
+    mask: &WideRegData,
+    words: usize,
+    out: &mut WideRegData,
+) {
+    *out = WideRegData::ZERO;
+    for i in 0..words {
+        let mut covered = 0;
+        let mut value = 0;
+        for rule in rules {
+            let m = mask.word(i) & rule.mask.get(i).copied().unwrap_or(0);
+            if m != 0 {
+                value |= apply_scalar_read(rule.behavior, &mut stored.0[i], m) & m;
+            }
+            covered |= rule.mask.get(i).copied().unwrap_or(0);
+        }
+        out.set_word(i, value | (stored.word(i) & mask.word(i) & !covered));
+    }
 }
 
 /// Reset value or writable mask of a declaration. A scalar `RegInit` keeps the

@@ -9,6 +9,7 @@
 //! the map untouched.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use crate::entity::{EntityState, TransactionState};
 use crate::map_core::{MapCore, RegisterBank, RegisterMap};
@@ -391,26 +392,29 @@ impl<'a> Reader<'a> {
 }
 
 impl MapCore {
+    pub(crate) fn validate_snapshot_schema(&self) -> Result<(), Error> {
+        let mut ids = HashSet::new();
+        let mut orders = HashSet::new();
+        for node in self.entities().filter(|node| node.snapshot.kind == SnapshotKind::Migratable) {
+            if node.snapshot.stable_id.is_empty()
+                || !ids.insert(node.snapshot.stable_id.as_str())
+                || node.snapshot.order.is_some_and(|order| !orders.insert(order))
+            {
+                return invalid("duplicate/empty snapshot id or order");
+            }
+        }
+        Ok(())
+    }
+
     /// Snapshot registers in schema order.
     fn snapshot_nodes(&self) -> Result<Vec<&EntityState>, Error> {
         if !self.finalized {
             return Err(Error::configuration("snapshot of an unfinished register map"));
         }
-        let mut nodes: Vec<&EntityState> = Vec::new();
-        for node in self.entities() {
-            let meta = &node.snapshot;
-            if meta.kind != SnapshotKind::Migratable {
-                continue;
-            }
-            let clash = nodes.iter().any(|other| {
-                other.snapshot.stable_id == meta.stable_id
-                    || meta.order.is_some_and(|order| other.snapshot.order == Some(order))
-            });
-            if meta.stable_id.is_empty() || clash {
-                return invalid("duplicate/empty snapshot id or order");
-            }
-            nodes.push(node);
-        }
+        self.validate_snapshot_schema()?;
+        let mut nodes: Vec<&EntityState> = self.entities()
+            .filter(|node| node.snapshot.kind == SnapshotKind::Migratable)
+            .collect();
         nodes.sort_by(|a, b| snapshot_order(a, b));
         Ok(nodes)
     }
