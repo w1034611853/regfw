@@ -1,17 +1,40 @@
 //! Wide registers and multi-beat transactions (C++ `runtime/wide_access.cpp`).
 //!
-//! Every access owns its wide values. Transaction slots are borrowed only for
+//! Every access owns its wide values, and a beat is staged and committed limb
+//! by limb. Whole values are built only for what reads them: hooks, callbacks,
+//! rules, custom behaviors and the log. Transaction slots are borrowed only for
 //! short, non-callback updates, so nested dispatch and reset cannot invalidate them.
 
+use std::mem::MaybeUninit;
+
 use crate::access::Resolution;
+use crate::access_info::RegAccessInfo;
 use crate::behavior::{
-    apply_wide_mixed_read, apply_wide_mixed_write, apply_wide_read, apply_wide_rules_read,
-    apply_wide_rules_write, apply_wide_write,
+    Access, apply_wide_mixed_read, apply_wide_mixed_write, apply_wide_read, apply_wide_rules_read,
+    apply_wide_rules_write,
 };
 use crate::callback::CtxPtr;
 use crate::entity::EntityState;
 use crate::map_core::{MapCore, LOG_ERROR, LOG_WARN};
 use crate::types::*;
+
+/// Detaches the borrowed wide values when an access leaves, by return or by
+/// unwind, so the resolution never keeps a pointer into a dead frame.
+struct ClearWideValues(*mut ());
+
+impl Drop for ClearWideValues {
+    fn drop(&mut self) {
+        // SAFETY: the info outlives this guard and is no longer used during unwinding.
+        unsafe { (*(self.0.cast::<RegAccessInfo<'_>>())).detach_wide() };
+    }
+}
+
+/// Points the access at `values`, storage owned by the calling access, and
+/// returns the guard that undoes it.
+fn attach_values(r: &mut Resolution<'_>, values: &mut MaybeUninit<WideAccessValues>) -> ClearWideValues {
+    r.info.attach_wide(values);
+    ClearWideValues((&mut r.info as *mut RegAccessInfo<'_>).cast())
+}
 
 #[inline(always)]
 fn covers_top(offset: u32, size: u32, bytes: u32) -> bool {
@@ -85,11 +108,7 @@ fn wide_write_value(
             apply_wide_mixed_write(rules, &mut out, old, input, mask, words);
             out
         }
-        (None, None, None, None) => {
-            let mut out = WideRegData::ZERO;
-            apply_wide_write(node.builtin, &mut out, old, input, mask, words);
-            out
-        }
+        (None, None, None, None) => unreachable!("a built-in register commits limb by limb"),
     }
 }
 
@@ -131,29 +150,82 @@ fn wide_read_value(node: &EntityState, ctx: CtxPtr, stored: &mut WideRegData, ma
 }
 
 #[inline(always)]
-fn lane(value: &WideRegData, offset: u32, size: u32, words: usize) -> RegData {
-    let mut shifted = *value;
-    shifted.shift_right(offset * 8, words);
-    shifted.low_u64() & low_mask(size * 8)
+fn lane(value: &WideRegData, offset: u32, size: u32, _words: usize) -> RegData {
+    if size == 8 && offset % 8 == 0 {
+        return value.word((offset / 8) as usize);
+    }
+    let mut out = 0;
+    for byte in 0..size as usize {
+        let at = offset as usize + byte;
+        out |= ((value.word(at / 8) >> ((at % 8) * 8)) & 0xff) << (byte * 8);
+    }
+    out & low_mask(size * 8)
 }
 
 #[inline(always)]
 fn values<'a>(r: &'a Resolution<'_>) -> &'a WideAccessValues {
-    r.info.wide_values.as_deref().expect("wide values prepared")
+    r.info.wide_values()
+}
+
+/// One bus beat as limbs: `mask` selects the bits of limb `limb`, and of the
+/// limb after it when the beat crosses a limb, that carry `data`.
+#[derive(Clone, Copy)]
+struct Beat {
+    limb: usize,
+    mask: [RegData; 2],
+    data: [RegData; 2],
+}
+
+impl Beat {
+    #[inline(always)]
+    fn new(offset: u32, size: u32, raw: RegData) -> Self {
+        let (shift, bits) = (offset % 8 * 8, size * 8);
+        // Bits past the end of the limb land in the low bits of the next one.
+        let (rest_mask, rest_data) =
+            if shift + bits > 64 { (low_mask(bits) >> (64 - shift), raw >> (64 - shift)) } else { (0, 0) };
+        Self {
+            limb: (offset / 8) as usize,
+            mask: [low_mask(bits) << shift, rest_mask],
+            data: [raw << shift, rest_data],
+        }
+    }
+
+    /// Limbs the beat touches: one, or two when it crosses a limb.
+    #[inline(always)]
+    fn limbs(&self) -> usize {
+        1 + usize::from(self.mask[1] != 0)
+    }
+}
+
+/// Whether an access of `r` needs whole wide values: a hook, a callback or
+/// the log reads them, or rules or a custom behavior take the whole register.
+#[inline(always)]
+fn whole_values(core: &MapCore, r: &Resolution<'_>) -> bool {
+    let node = r.node;
+    core.pre_access.is_some()
+        || r.pre_access.is_some()
+        || !node.derivations.is_empty()
+        || node.observed::<true>()
+        || !node.is_builtin()
+        || core.logging()
 }
 
 fn transaction_values(r: &mut Resolution<'_>) {
     let node = r.node;
     let (shift, words) = (u32::from(r.info.internal_byte_offset) * 8, node.limbs());
     let stored = read_storage(node, r.linear);
-    let values = r.info.wide_values.get_or_insert_with(|| Box::new(WideAccessValues::default()));
-    values.raw_data = WideRegData::from_u64(r.info.raw_data);
-    values.bus_mask = WideRegData::from_u64(low_mask(u32::from(r.info.size) * 8));
-    values.bus_mask.shift_left(shift, words);
-    values.bus_data = values.raw_data;
-    values.bus_data.shift_left(shift, words);
-    values.stored_before = stored;
-    values.stored_after = stored;
+    let (raw, size) = (r.info.raw_data, r.info.size);
+    let mut bus_mask = WideRegData::from_u64(low_mask(u32::from(size) * 8));
+    bus_mask.shift_left(shift, words);
+    let mut bus_data = WideRegData::from_u64(raw);
+    bus_data.shift_left(shift, words);
+    r.info.write_wide_values(WideAccessValues {
+        raw_data: WideRegData::from_u64(raw),
+        bus_data,
+        bus_mask,
+        stored_before: stored,
+        stored_after: stored,
+    });
     r.info.stored_before = stored.low_u64();
     r.info.stored_after = r.info.stored_before;
 }
@@ -183,7 +255,11 @@ fn rejected_read(size: u8) -> RegMmioReadResult {
     }
 }
 
-fn prepare_write(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>) -> Result<(), RegMemTxResult> {
+fn prepare_write(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, whole: bool) -> Result<(), RegMemTxResult> {
+    if !whole {
+        // Nothing reads the access: only the geometry of the beat is checked.
+        return core.prepare(ctx, r);
+    }
     if !r.node.derivations.is_empty() || core.log_enabled(LOG_ERROR) {
         transaction_values(r);
     }
@@ -211,17 +287,23 @@ fn complete_read_event(core: &MapCore, ctx: CtxPtr, r: &Resolution<'_>, returned
     }
 }
 
-fn read_value_path(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, mask: &WideRegData) -> (WideRegData, bool) {
+fn read_value_path(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, mask: &WideRegData, whole: bool) -> (WideRegData, bool) {
     let node = r.node;
     let words = node.limbs();
     let before = read_storage(node, r.linear);
+    let simple = whole && node.is_builtin() && !matches!(node.builtin, Access::Rc | Access::WriteOnly);
     let mut after = before;
-    let mut returned = wide_read_value(node, ctx, &mut after, mask, words);
-    returned.and(&WideRegData::mask(node.value_bits), words);
-    write_storage(node, r.linear, &after);
-    let after = read_storage(node, r.linear);
+    let mut returned = if simple {
+        before
+    } else {
+        let mut returned = wide_read_value(node, ctx, &mut after, mask, words);
+        returned.and(&WideRegData::mask(node.value_bits), words);
+        write_storage(node, r.linear, &after);
+        returned
+    };
+    let after = if simple { before } else { read_storage(node, r.linear) };
     {
-        let values = r.info.wide_values.as_deref_mut().expect("wide values prepared");
+        let values = r.info.wide_values_mut();
         values.stored_before = before;
         values.stored_after = after;
     }
@@ -249,6 +331,8 @@ fn read_value_path(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, mask: &W
 }
 
 pub(crate) fn read_wide(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>) -> RegMmioReadResult {
+    let mut local = MaybeUninit::uninit();
+    let _guard = attach_values(r, &mut local);
     let invalid = crate::access::invalid_read(r.info.size);
     match prepare_access(core, ctx, r) {
         Ok(()) => {}
@@ -256,7 +340,7 @@ pub(crate) fn read_wide(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>) -> 
         Err(PrepareRead::Error(result)) => return RegMmioReadResult { value: invalid, result },
     }
     let bus_mask = values(r).bus_mask;
-    let (returned, source_ok) = read_value_path(core, ctx, r, &bus_mask);
+    let (returned, source_ok) = read_value_path(core, ctx, r, &bus_mask, false);
     let lane = lane(&returned, u32::from(r.info.internal_byte_offset), u32::from(r.info.size), r.node.limbs());
     core.access_log(r, lane, "");
     complete_read_event(core, ctx, r, &returned, source_ok);
@@ -264,14 +348,75 @@ pub(crate) fn read_wide(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>) -> 
 }
 
 pub(crate) fn write_wide(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, _request: RegData) -> RegMmioWriteResult {
-    if let Err(result) = prepare_write(core, ctx, r) {
+    let mut local = MaybeUninit::uninit();
+    let _guard = attach_values(r, &mut local);
+    let whole = whole_values(core, r);
+    if let Err(result) = prepare_write(core, ctx, r, whole) {
         return RegMmioWriteResult { result };
     }
-    commit_write(core, ctx, r, "", false)
+    commit_write(core, ctx, r, "", false, whole)
 }
 
-fn commit_write(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, action: &str, clear_pending: bool) -> RegMmioWriteResult {
+/// Stores the write of a built-in register limb by limb: the staged beats
+/// when `clear_pending`, else the beat of the access itself.
+#[inline(always)]
+fn commit_builtin(node: &EntityState, r: &Resolution<'_>, clear_pending: bool) {
+    if clear_pending {
+        let words = node.limbs();
+        node.update_transaction(r.linear, |state| {
+            node.commit_limbs(r.linear, 0, &state.write_mask.0[..words], &state.write_pending.0[..words]);
+            state.drop_staged(words);
+        });
+    } else {
+        let (offset, size) = (u32::from(r.info.internal_byte_offset), u32::from(r.info.size));
+        let beat = Beat::new(offset, size, r.info.raw_data);
+        node.commit_limbs(r.linear, beat.limb, &beat.mask[..beat.limbs()], &beat.data[..beat.limbs()]);
+    }
+}
+
+/// Publishes the storage before and after a write, logs the access and runs
+/// `on_write`.
+fn after_write(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, old: WideRegData, action: &str) {
     let node = r.node;
+    let after = read_storage(node, r.linear);
+    {
+        let values = r.info.wide_values_mut();
+        values.stored_before = old;
+        values.stored_after = after;
+    }
+    r.info.stored_before = old.low_u64();
+    r.info.stored_after = after.low_u64();
+    core.access_log(r, r.info.stored_after, action);
+    let written = match node.wide() {
+        Some(wide) => wide.on_write.as_ref().map(|callback| callback.call(ctx, &old, &r.info)),
+        None => node.callbacks().on_write.as_ref().map(|callback| callback.call_full(ctx, old.low_u64(), &r.info)),
+    };
+    if let Some(Err(error)) = written {
+        let failure = Failure::from_error(error);
+        core.log_error("on_write", &node.name, Some(&r.info), Some(&failure));
+    }
+}
+
+fn commit_write(
+    core: &MapCore,
+    ctx: CtxPtr,
+    r: &mut Resolution<'_>,
+    action: &str,
+    clear_pending: bool,
+    whole: bool,
+) -> RegMmioWriteResult {
+    let node = r.node;
+    if node.is_builtin() {
+        if !whole {
+            commit_builtin(node, r, clear_pending);
+            return RegMmioWriteResult { result: RegMemTxResult::Ok };
+        }
+        let old = read_storage(node, r.linear);
+        commit_builtin(node, r, clear_pending);
+        after_write(core, ctx, r, old, action);
+        return RegMmioWriteResult { result: RegMemTxResult::Ok };
+    }
+    // Rules and custom behaviors take the whole register.
     let words = node.limbs();
     let (bus_mask, bus_data) = {
         let values = values(r);
@@ -291,25 +436,9 @@ fn commit_write(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, action: &st
     after.and(&WideRegData::mask(node.value_bits), words);
     write_storage(node, r.linear, &after);
     if clear_pending {
-        node.clear_write_pending(r.linear);
+        node.update_transaction(r.linear, |state| state.drop_staged(words));
     }
-    let after = read_storage(node, r.linear);
-    {
-        let values = r.info.wide_values.as_deref_mut().expect("wide values prepared");
-        values.stored_before = old;
-        values.stored_after = after;
-    }
-    r.info.stored_before = old.low_u64();
-    r.info.stored_after = after.low_u64();
-    core.access_log(r, r.info.stored_after, action);
-    let written = match node.wide() {
-        Some(wide) => wide.on_write.as_ref().map(|callback| callback.call(ctx, &old, &r.info)),
-        None => node.callbacks().on_write.as_ref().map(|callback| callback.call_full(ctx, old.low_u64(), &r.info)),
-    };
-    if let Some(Err(error)) = written {
-        let failure = Failure::from_error(error);
-        core.log_error("on_write", &node.name, Some(&r.info), Some(&failure));
-    }
+    after_write(core, ctx, r, old, action);
     RegMmioWriteResult { result: RegMemTxResult::Ok }
 }
 
@@ -323,6 +452,8 @@ fn native_beat(offset: u32, size: u32, bytes: u32) -> bool {
 }
 
 pub(crate) fn write_transaction(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>, _request: RegData) -> RegMmioWriteResult {
+    let mut local = MaybeUninit::uninit();
+    let _guard = attach_values(r, &mut local);
     let node = r.node;
     let (offset, size, bytes) = (
         u32::from(r.info.internal_byte_offset),
@@ -335,51 +466,37 @@ pub(crate) fn write_transaction(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<
         }
         return write_wide(core, ctx, r, _request);
     }
-    if let Err(result) = prepare_write(core, ctx, r) {
+    let whole = whole_values(core, r);
+    if let Err(result) = prepare_write(core, ctx, r, whole) {
         return RegMmioWriteResult { result };
     }
-    let words = node.limbs();
     let commit = match node.transaction_policy.write {
         WriteMode::LowToHigh => covers_top(offset, size, bytes),
         _ => offset == 0,
     };
-    let (bus_mask, bus_data) = {
-        let values = values(r);
-        (values.bus_mask, values.bus_data)
-    };
-    let staged = node.update_transaction(r.linear, |state| {
-        let mut pending = state.write_pending;
-        pending.and_not(&bus_mask, words);
-        let mut data = bus_data;
-        data.and(&bus_mask, words);
-        pending.or(&data, words);
-        let mut mask = state.write_mask;
-        mask.or(&bus_mask, words);
-        if commit {
-            (pending, mask)
-        } else {
-            state.write_pending = pending;
-            state.write_mask = mask;
-            (WideRegData::ZERO, WideRegData::ZERO)
-        }
-    });
+    let beat = Beat::new(offset, size, r.info.raw_data);
+    let lanes = beat.limbs();
+    node.update_transaction(r.linear, |state| state.stage(beat.limb, &beat.mask[..lanes], &beat.data[..lanes]));
     if !commit {
         core.access_log(r, r.info.raw_data, "stage-write");
         return RegMmioWriteResult { result: RegMemTxResult::Ok };
     }
-    {
-        let values = r.info.wide_values.as_deref_mut().expect("wide values prepared");
-        values.bus_data = staged.0;
-        values.bus_mask = staged.1;
+    if whole {
+        // Hooks and callbacks see the staged value as what the bus wrote.
+        node.update_transaction(r.linear, |state| {
+            let values = r.info.wide_values_mut();
+            values.bus_data = state.write_pending;
+            values.bus_mask = state.write_mask;
+            r.info.bus_data = state.write_pending.low_u64();
+            r.info.bus_mask = state.write_mask.low_u64();
+        });
     }
-    r.info.bus_data = staged.0.low_u64();
-    r.info.bus_mask = staged.1.low_u64();
-    let result = commit_write(core, ctx, r, "commit-write", true);
-    node.prune_transaction(r.linear, words);
-    result
+    commit_write(core, ctx, r, "commit-write", true, whole)
 }
 
 pub(crate) fn read_transaction(core: &MapCore, ctx: CtxPtr, r: &mut Resolution<'_>) -> RegMmioReadResult {
+    let mut local = MaybeUninit::uninit();
+    let _guard = attach_values(r, &mut local);
     let node = r.node;
     let (invalid, mode) = (crate::access::invalid_read(r.info.size), node.transaction_policy.read);
     let (offset, size, bytes) = (
@@ -418,8 +535,7 @@ fn snapshot_read(
 ) -> RegMmioReadResult {
     let node = r.node;
     let invalid = crate::access::invalid_read(r.info.size);
-    if !start && !node.transaction_state(r.linear).is_some_and(|state| state.has_read_snapshot) {
-        node.prune_transaction(r.linear, words);
+    if !start && !node.has_read_snapshot(r.linear) {
         core.emit(
             LOG_WARN,
             "read-without-start",
@@ -437,7 +553,7 @@ fn snapshot_read(
     let (returned, source_ok) = if start {
         node.update_transaction(r.linear, |state| state.has_read_snapshot = false);
         let generation = node.generation.get();
-        let (returned, source_ok) = read_value_path(core, ctx, r, &WideRegData::mask(node.value_bits));
+        let (returned, source_ok) = read_value_path(core, ctx, r, &WideRegData::mask(node.value_bits), true);
         if node.generation.get() == generation {
             node.update_transaction(r.linear, |state| {
                 state.snapshot = returned;
@@ -447,11 +563,12 @@ fn snapshot_read(
         }
         (returned, source_ok)
     } else {
-        let state = node.transaction_state(r.linear).expect("active read snapshot");
-        if complete {
-            node.update_transaction(r.linear, |state| state.has_read_snapshot = false);
-        }
-        (state.snapshot, state.read_source_ok)
+        node.update_transaction(r.linear, |state| {
+            if complete {
+                state.has_read_snapshot = false;
+            }
+            (state.snapshot, state.read_source_ok)
+        })
     };
     let lane = lane(&returned, offset, size, words);
     let action = if start { "snapshot-read" } else if complete { "complete-read" } else { "snapshot-lane" };
@@ -459,7 +576,6 @@ fn snapshot_read(
     if complete {
         complete_read_event(core, ctx, r, &returned, source_ok);
     }
-    node.prune_transaction(r.linear, words);
     RegMmioReadResult { value: lane, result: RegMemTxResult::Ok }
 }
 
@@ -476,7 +592,7 @@ fn latched_read(
     let top = covers_top(offset, size, u32::from(node.value_bytes));
     let bus_mask = values(r).bus_mask;
     let generation = node.generation.get();
-    let (mut returned, source_ok) = read_value_path(core, ctx, r, &bus_mask);
+    let (mut returned, source_ok) = read_value_path(core, ctx, r, &bus_mask, false);
     let mut consumed = false;
     if node.generation.get() == generation {
         node.update_transaction(r.linear, |state| {
@@ -511,6 +627,5 @@ fn latched_read(
     };
     core.access_log(r, lane, action);
     complete_read_event(core, ctx, r, &returned, source_ok);
-    node.prune_transaction(r.linear, words);
     RegMmioReadResult { value: lane, result: RegMemTxResult::Ok }
 }

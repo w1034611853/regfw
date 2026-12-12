@@ -7,8 +7,9 @@
 
 use std::any::TypeId;
 use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
 use std::ops::Deref;
-use std::ptr;
+use std::ptr::NonNull;
 
 use crate::decoder::MountContext;
 use crate::types::*;
@@ -155,6 +156,28 @@ impl Clone for RegAccessFieldSet {
     }
 }
 
+#[derive(Debug)]
+enum WideValues {
+    Borrowed(NonNull<WideAccessValues>),
+    Owned(Box<WideAccessValues>),
+}
+
+impl Clone for WideValues {
+    fn clone(&self) -> Self {
+        Self::Owned(Box::new(self.get().clone()))
+    }
+}
+
+impl WideValues {
+    fn get(&self) -> &WideAccessValues {
+        match self {
+            // SAFETY: borrowed values live in their access frame and are detached on unwind.
+            Self::Borrowed(pointer) => unsafe { pointer.as_ref() },
+            Self::Owned(values) => values,
+        }
+    }
+}
+
 /// Everything a callback observes about one register access. Scalar fields
 /// hold the low 64 bits of wide values; [`wide`](RegAccessInfo::wide) exposes the rest.
 #[derive(Clone, Debug)]
@@ -180,7 +203,7 @@ pub struct RegAccessInfo<'a> {
     pub stored_before: RegData,
     pub stored_after: RegData,
     pub register_width_bits: u32,
-    pub(crate) wide_values: Option<Box<WideAccessValues>>,
+    wide_values: Option<WideValues>,
     pub route: AccessRoute,
     pub alias_access_policy: AliasAccessPolicy,
     pub source_instance: Option<u32>,
@@ -231,7 +254,46 @@ impl<'a> RegAccessInfo<'a> {
     /// Full values of a wide register access.
     #[inline(always)]
     pub fn wide(&self) -> Option<&WideAccessValues> {
-        self.is_wide().then_some(self.wide_values.as_deref()).flatten()
+        self.is_wide().then(|| self.wide_values.as_ref().map(WideValues::get)).flatten()
+    }
+
+    /// Full values of an access that prepared them.
+    pub(crate) fn wide_values(&self) -> &WideAccessValues {
+        self.wide_values.as_ref().expect("wide values prepared").get()
+    }
+
+    /// Full values of an access that prepared them, for a short update that
+    /// runs no user code.
+    pub(crate) fn wide_values_mut(&mut self) -> &mut WideAccessValues {
+        match self.wide_values.as_mut().expect("wide values attached") {
+            WideValues::Borrowed(pointer) => {
+                // SAFETY: mutation happens only between immutable callback projections.
+                unsafe { pointer.as_mut() }
+            }
+            WideValues::Owned(values) => values,
+        }
+    }
+
+    /// Borrows the wide values of an access; the caller owns the storage.
+    pub(crate) fn attach_wide(&mut self, values: &mut MaybeUninit<WideAccessValues>) {
+        // SAFETY: `transaction_values` initializes the record before any read.
+        self.wide_values = Some(WideValues::Borrowed(unsafe { NonNull::new_unchecked(values.as_mut_ptr()) }));
+    }
+
+    /// Replaces the full values of an access that owns or borrowed storage.
+    pub(crate) fn write_wide_values(&mut self, new: WideAccessValues) {
+        match self.wide_values.as_mut().expect("wide values attached") {
+            WideValues::Borrowed(pointer) => {
+                // SAFETY: the pointer names this access's writable, possibly uninitialized slot.
+                unsafe { pointer.as_ptr().write(new) };
+            }
+            WideValues::Owned(values) => **values = new,
+        }
+    }
+
+    /// Drops a borrowed wide-values pointer; the owner of the storage is going away.
+    pub(crate) fn detach_wide(&mut self) {
+        self.wide_values = None;
     }
 
     #[inline(always)]
@@ -359,15 +421,15 @@ impl ScalarReadContext {
 
 /// Field buffers owned by one access frame, keeping nested dispatch disjoint.
 pub(crate) struct AccessScratch {
-    pub index: FieldArray,
-    pub mapped: FieldArray,
+    pub index: MaybeUninit<FieldArray>,
+    pub mapped: MaybeUninit<FieldArray>,
 }
 
 impl AccessScratch {
     pub(crate) const fn new() -> Self {
         Self {
-            index: [EMPTY_FIELD; MAX_REG_ACCESS_FIELDS],
-            mapped: [EMPTY_FIELD; MAX_REG_ACCESS_FIELDS],
+            index: MaybeUninit::uninit(),
+            mapped: MaybeUninit::uninit(),
         }
     }
 }
@@ -437,8 +499,8 @@ impl MappedAccessFrame<'_> {
         i.mapped_fields = RegAccessFieldSet::EMPTY;
         // SAFETY: this scratch belongs exclusively to this mapped access frame.
         unsafe {
-            i.index_fields.borrow(ptr::addr_of_mut!((*self.scratch.get()).index));
-            i.mapped_fields.borrow(ptr::addr_of_mut!((*self.scratch.get()).mapped));
+            i.index_fields.borrow((*self.scratch.get()).index.as_mut_ptr());
+            i.mapped_fields.borrow((*self.scratch.get()).mapped.as_mut_ptr());
         }
         if let Some(mapping) = self.mapping {
             i.index_fields.push(StoredField {
@@ -501,8 +563,39 @@ impl<'a> ScalarAccessFrame<'a> {
     /// Lends fully assembled access info for the duration of `f`.
     #[inline(always)]
     pub(crate) fn with_info<R>(&self, f: impl FnOnce(&RegAccessInfo<'_>) -> R) -> R {
+        if self.mapped.is_none() {
+            let node = self.site.entity();
+            let index = node.index(self.linear);
+            let info = RegAccessInfo {
+                kind: self.kind,
+                address: self.address,
+                alias_resolved_address: self.target,
+                resolved_address: self.target,
+                size: self.site.fast_size,
+                internal_byte_offset: 0,
+                request_index: index,
+                index,
+                raw_data: self.raw,
+                bus_data: self.raw,
+                bus_mask: low_mask(node.value_bits),
+                stored_before: self.before,
+                stored_after: self.after,
+                register_width_bits: node.value_bits,
+                wide_values: None,
+                route: self.site.route,
+                alias_access_policy: self.site.policy,
+                source_instance: self.site.instance,
+                identity: None,
+                access_group: "",
+                view_path: &self.site.view_name,
+                index_fields: RegAccessFieldSet::EMPTY,
+                mapped_fields: RegAccessFieldSet::EMPTY,
+                is_alias: self.site.used,
+            };
+            return f(&info);
+        }
         let mut info = RegAccessInfo::empty();
-        self.fill(&mut info);
+        self.mapped.expect("mapped frame").fill(&mut info, self);
         f(&info)
     }
 
@@ -521,41 +614,4 @@ impl<'a> ScalarAccessFrame<'a> {
         }
     }
 
-    /// Fills a fresh info with this frame's access.
-    #[inline(always)]
-    pub(crate) fn fill<'i>(&self, info: &mut RegAccessInfo<'i>)
-    where
-        'a: 'i,
-    {
-        match self.mapped {
-            Some(mapped) => mapped.fill(info, self),
-            None => self.fill_scalar(info),
-        }
-    }
-
-    fn fill_scalar<'i>(&self, i: &mut RegAccessInfo<'i>)
-    where
-        'a: 'i,
-    {
-        let node = self.site.entity();
-        let bits = node.value_bits;
-        i.kind = self.kind;
-        i.address = self.address;
-        i.alias_resolved_address = self.target;
-        i.resolved_address = self.target;
-        i.size = self.site.fast_size;
-        i.register_width_bits = bits;
-        i.bus_mask = low_mask(bits);
-        i.request_index = node.index(self.linear);
-        i.index = i.request_index;
-        i.raw_data = self.raw;
-        i.bus_data = self.raw;
-        i.stored_before = self.before;
-        i.stored_after = self.after;
-        i.route = self.site.route;
-        i.alias_access_policy = self.site.policy;
-        i.source_instance = self.site.instance;
-        i.view_path = &self.site.view_name;
-        i.is_alias = self.site.used;
-    }
 }

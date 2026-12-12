@@ -61,11 +61,6 @@ pub(crate) struct FormulaArraySpec {
     pub occupied: u32,
     pub rank: u8,
     pub kind: DecodeKind,
-    /// Axes sorted by ascending stride.
-    strides_asc: [u64; MAX_REG_DIMS],
-    extents_asc: [u32; MAX_REG_DIMS],
-    /// Row-major linear multiplier of each axis, in stride order.
-    multiplier: [u32; MAX_REG_DIMS],
     /// Axes in declaration order; this is what `RegElementIndex` exposes.
     strides_decl: [u64; MAX_REG_DIMS],
     extents_decl: [u32; MAX_REG_DIMS],
@@ -121,11 +116,6 @@ impl FormulaArraySpec {
             }
         }
         let mut spec = Self::empty(count, occupied, rank as u8);
-        for (d, &axis) in axes[..rank].iter().enumerate() {
-            spec.strides_asc[d] = strides[axis];
-            spec.extents_asc[d] = dims[axis];
-            spec.multiplier[d] = node.multipliers[axis];
-        }
         for axis in 0..rank {
             spec.strides_decl[axis] = strides[axis];
             spec.extents_decl[axis] = dims[axis];
@@ -166,9 +156,6 @@ impl FormulaArraySpec {
             occupied,
             rank,
             kind: DecodeKind::Scalar,
-            strides_asc: [0; MAX_REG_DIMS],
-            extents_asc: [0; MAX_REG_DIMS],
-            multiplier: [0; MAX_REG_DIMS],
             strides_decl: [0; MAX_REG_DIMS],
             extents_decl: [0; MAX_REG_DIMS],
             sparse: Rc::from(Vec::new()),
@@ -180,11 +167,8 @@ impl FormulaArraySpec {
     pub(crate) fn affine(count: u32, occupied: u32, stride: u64) -> Self {
         let dense = stride == occupied as u64;
         let mut spec = Self::empty(count, occupied, 1);
-        spec.strides_asc[0] = stride;
-        spec.extents_asc[0] = count;
         spec.strides_decl[0] = stride;
         spec.extents_decl[0] = count;
-        spec.multiplier[0] = 1;
         spec.kind = if dense { DecodeKind::Dense } else { DecodeKind::Monotone };
         spec.span = if dense {
             count as u64 * occupied as u64
@@ -216,8 +200,6 @@ impl FormulaArraySpec {
             && self.kind == other.kind
             && self.rank == other.rank
             && self.span == other.span
-            && self.strides_asc == other.strides_asc
-            && self.extents_asc == other.extents_asc
             && self.strides_decl == other.strides_decl
             && self.extents_decl == other.extents_decl
             && self.sparse.len() == other.sparse.len()
@@ -298,13 +280,20 @@ fn hash_word(key: u64) -> u64 {
     (key >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
+/// One slot of the open-addressed table of a sparse layout. Key and record
+/// travel together, so a probe loads one cache line.
+#[derive(Clone, Copy)]
+struct SparseSlot {
+    key: u64,
+    access: PreparedAccessInfo,
+}
+
 /// Per-word lookup of one entity geometry: direct indexing for compact spans,
 /// an open-addressed table for sparse ones. Built once, never on the MMIO path.
 pub(crate) struct EntityLayout {
     dense: Box<[PreparedAccessInfo]>,
     dense_base: u64,
-    keys: Box<[u64]>,
-    values: Box<[PreparedAccessInfo]>,
+    sparse: Box<[SparseSlot]>,
     pub key_count: usize,
 }
 
@@ -326,28 +315,28 @@ impl EntityLayout {
             return Self {
                 dense: dense.into(),
                 dense_base: first,
-                keys: Vec::new().into(),
-                values: Vec::new().into(),
+                sparse: Vec::new().into(),
                 key_count,
             };
         }
         let capacity = (key_count * 2).max(1).next_power_of_two();
-        let mut keys = vec![EMPTY_KEY; capacity];
-        let mut values = vec![PreparedAccessInfo::default(); capacity];
+        let empty = SparseSlot {
+            key: EMPTY_KEY,
+            access: PreparedAccessInfo::default(),
+        };
+        let mut sparse = vec![empty; capacity];
         let mask = capacity - 1;
         for (key, access) in words {
             let mut index = hash_word(key) as usize & mask;
-            while keys[index] != EMPTY_KEY {
+            while sparse[index].key != EMPTY_KEY {
                 index = (index + 1) & mask;
             }
-            keys[index] = key;
-            values[index] = access;
+            sparse[index] = SparseSlot { key, access };
         }
         Self {
             dense: Vec::new().into(),
             dense_base: 0,
-            keys: keys.into(),
-            values: values.into(),
+            sparse: sparse.into(),
             key_count,
         }
     }
@@ -358,12 +347,13 @@ impl EntityLayout {
             let access = self.dense.get((key.wrapping_sub(self.dense_base) >> 2) as usize)?;
             return (access.ordinal != NONE).then_some(access);
         }
-        let mask = self.keys.len() - 1;
+        let mask = self.sparse.len() - 1;
         let mut index = hash_word(key) as usize & mask;
         loop {
-            match self.keys[index] {
+            let slot = &self.sparse[index];
+            match slot.key {
                 EMPTY_KEY => return None,
-                stored if stored == key => return Some(&self.values[index]),
+                stored if stored == key => return Some(&slot.access),
                 _ => index = (index + 1) & mask,
             }
         }
@@ -385,7 +375,7 @@ impl EntityLayout {
                 .map(|(i, _)| base + (i as u64) * 4)
                 .collect();
         }
-        self.keys.iter().copied().filter(|&key| key != EMPTY_KEY).collect()
+        self.sparse.iter().map(|slot| slot.key).filter(|&key| key != EMPTY_KEY).collect()
     }
 }
 
@@ -469,6 +459,7 @@ pub(crate) struct MountContext {
     /// Canonical base of the binding.
     pub target: u64,
     pub mount_base: u64,
+    pub linear: u32,
     pub scope: u32,
     pub route: AccessRoute,
     pub policy: AliasAccessPolicy,
@@ -482,7 +473,6 @@ pub(crate) struct MountContext {
     pub read_path: Path,
     pub write_path: Path,
     pub fast_size: u8,
-    pub fast_directions: u8,
     /// Identity window: the instance this mount serves and its offset inside.
     pub request_id: u32,
     pub mount_inner: u64,
@@ -564,29 +554,33 @@ impl AliasEntry {
     }
 }
 
-/// A word decoded into one view.
+/// A word decoded into one view. Two references fit a pair of registers, so a
+/// decoded word travels without a copy through the stack.
 #[derive(Clone, Copy)]
 pub(crate) struct PreparedHit<'a> {
     pub view: &'a EntityView,
-    pub context: &'a MountContext,
     pub access: &'a PreparedAccessInfo,
 }
 
 impl<'a> PreparedHit<'a> {
+    /// Per-instance binding of the mount the word belongs to.
+    #[inline(always)]
+    pub(crate) fn context(&self) -> &'a MountContext {
+        &self.view.prepared[self.access.ordinal as usize]
+    }
+
     /// Canonical address of a bus address inside this mount.
     #[inline(always)]
     pub(crate) fn canonical(&self, bus_address: u64) -> u64 {
-        self.context.target.wrapping_add(bus_address.wrapping_sub(self.context.mount_base))
+        self.context().target.wrapping_add(bus_address.wrapping_sub(self.context().mount_base))
     }
 
     /// The same word in the view of identity `id`. `identity_targets` must be
     /// complete for the view.
     #[inline(always)]
     pub(crate) fn redirected(&self, views: &'a [EntityView], id: u32) -> PreparedHit<'a> {
-        let target = &views[self.view.identity_targets[id as usize].unwrap() as usize];
         PreparedHit {
-            view: target,
-            context: &target.prepared[self.access.ordinal as usize],
+            view: &views[self.view.identity_targets[id as usize].unwrap() as usize],
             access: self.access,
         }
     }
@@ -1019,6 +1013,7 @@ impl FormulaDecoder {
                     node: binding.node,
                     target: binding.canonical_base,
                     mount_base: mount.base,
+                    linear: binding.linear,
                     scope: mount.scope,
                     route: AccessRoute {
                         kind: owner.route.kind,
@@ -1042,7 +1037,6 @@ impl FormulaDecoder {
                     read_path: Path::Generic,
                     write_path: Path::Generic,
                     fast_size: 0,
-                    fast_directions: 0,
                     request_id: 0,
                     mount_inner: 0,
                 }
@@ -1215,15 +1209,19 @@ impl FormulaDecoder {
         }
         let eligible = |context: &MountContext| -> u8 {
             let binding = &self.bindings[context.binding as usize];
-            if self.arrays[self.mounts[context.mount as usize].array as usize].occupied != 4
-                || (binding.has_derivations && (!binding.single_index || binding.single_metadata_only))
-            {
+            let occupied = self.arrays[self.mounts[context.mount as usize].array as usize].occupied;
+            let occupied_ok = match binding.fast_size {
+                1 | 2 | 4 => occupied == 4,
+                8 => occupied == 8,
+                _ => false,
+            };
+            if !occupied_ok || (binding.has_derivations && (!binding.single_index || binding.single_metadata_only)) {
                 return 0;
             }
             binding.fast_directions
         };
         // Plans per mount context, in view and ordinal order.
-        let mut plans: Vec<(Path, Path, u8, u8, u32, u64)> = Vec::new();
+        let mut plans = Vec::new();
         for view in &self.views {
             for (ordinal, context) in view.prepared.iter().enumerate() {
                 let binding = &self.bindings[context.binding as usize];
@@ -1281,33 +1279,29 @@ impl FormulaDecoder {
                         Path::Generic
                     }
                 };
-                plans.push((path(1), path(2), binding.fast_size, binding.fast_directions, request_id, mount_inner));
+                plans.push((path(1), path(2), binding.fast_size, request_id, mount_inner));
             }
         }
         let mut plans = plans.into_iter();
         for context in self.views.iter_mut().flat_map(|view| view.prepared.iter_mut()) {
-            let (read_path, write_path, fast_size, fast_directions, request_id, mount_inner) =
-                plans.next().expect("one plan per mount context");
+            let (read_path, write_path, fast_size, request_id, mount_inner) = plans.next().expect("one plan per mount context");
             context.read_path = read_path;
             context.write_path = write_path;
             context.fast_size = fast_size;
-            context.fast_directions = fast_directions;
             context.request_id = request_id;
             context.mount_inner = mount_inner;
         }
     }
 
+    #[inline(always)]
     fn in_view<'v>(&self, view: &'v EntityView, word: u64) -> Option<PreparedHit<'v>> {
         let access = view.layout.find(word.wrapping_sub(view.base))?;
-        Some(PreparedHit {
-            view,
-            context: &view.prepared[access.ordinal as usize],
-            access,
-        })
+        Some(PreparedHit { view, access })
     }
 
     /// Finds the word among overlapping views; the deeper or higher-priority
-    /// scope wins.
+    /// scope wins. Isolated views need no search below their own record.
+    #[inline(always)]
     fn lookup(&self, word: u64) -> Option<PreparedHit<'_>> {
         if let [single] = &self.views[..] {
             return (word >= single.base && word < single.end)
@@ -1319,6 +1313,14 @@ impl FormulaDecoder {
         if meta.isolated {
             return (word < meta.end).then(|| self.in_view(&self.views[top], word)).flatten();
         }
+        self.best_overlap(word, top)
+    }
+
+    /// Winner among the views that may cover `word` and overlap the last one
+    /// that starts at or below it.
+    #[cold]
+    #[inline(never)]
+    fn best_overlap(&self, word: u64, top: usize) -> Option<PreparedHit<'_>> {
         let mut hit: Option<PreparedHit<'_>> = None;
         for index in (0..=top).rev() {
             let meta = &self.view_metas[index];
@@ -1330,7 +1332,7 @@ impl FormulaDecoder {
             }
             if let Some(candidate) = self.in_view(&self.views[index], word) {
                 let better = hit.is_none_or(|hit| {
-                    self.compare(candidate.context.scope, hit.context.scope) == Ordering::Greater
+                    self.compare(candidate.context().scope, hit.context().scope) == Ordering::Greater
                 });
                 if better {
                     hit = Some(candidate);
@@ -1342,8 +1344,20 @@ impl FormulaDecoder {
 
     /// Decodes a 4-byte word. A reserve of equal or higher rank than the
     /// winning mount hides the word.
+    #[inline(always)]
     pub(crate) fn find(&self, word: u64) -> Option<PreparedHit<'_>> {
         let hit = self.lookup(word)?;
+        if hit.view.reserve_count == 0 {
+            return Some(hit);
+        }
+        self.clear_of_reserves(hit, word)
+    }
+
+    /// The same word once no reserve of equal or higher rank than its winning
+    /// mount covers it.
+    #[cold]
+    #[inline(never)]
+    fn clear_of_reserves<'a>(&'a self, hit: PreparedHit<'a>, word: u64) -> Option<PreparedHit<'a>> {
         let view = hit.view;
         let reserves = &self.view_reserves[view.reserve_begin..view.reserve_begin + view.reserve_count];
         for &index in reserves {
@@ -1351,7 +1365,7 @@ impl FormulaDecoder {
             if word < reserve.base {
                 break;
             }
-            if word < reserve.end && self.compare(reserve.scope, hit.context.scope) != Ordering::Less {
+            if word < reserve.end && self.compare(reserve.scope, hit.context().scope) != Ordering::Less {
                 return None;
             }
         }
@@ -1361,17 +1375,27 @@ impl FormulaDecoder {
     /// Binds a decoded word to its register element. Only this per-request
     /// entry is built per access; everything else was bound at finish.
     pub(crate) fn fill(&self, hit: PreparedHit<'_>, word: u64, out: &mut AliasEntry) {
-        let (info, bound) = (hit.access, hit.context);
+        self.fill_inner(hit, word, true, out);
+    }
+
+    /// Binds a decoded word for an access of `size` bytes. An access of at
+    /// most four bytes stays inside its word and skips the successor lookup.
+    pub(crate) fn fill_lane(&self, hit: PreparedHit<'_>, word: u64, size: u8, out: &mut AliasEntry) {
+        self.fill_inner(hit, word, size > 4, out);
+    }
+
+    fn fill_inner(&self, hit: PreparedHit<'_>, word: u64, check_next: bool, out: &mut AliasEntry) {
+        let (info, bound) = (hit.access, hit.context());
         out.scope = bound.scope;
         out.target = bound.target.wrapping_add(word.wrapping_sub(bound.mount_base));
         out.used = out.target != word;
         out.available = info.available as u64;
-        if out.available > 4 {
+        if check_next && out.available > 4 {
             // A view overlap or reserve can interrupt an otherwise continuous
             // wide register; its last word has no successor to check.
             let last = u64::from(info.byte + 4) >= entity(bound.node).occupied();
             let contiguous = last || self.find(word + 4).is_some_and(|next| {
-                next.context.mount == bound.mount
+                next.context().mount == bound.mount
                     && next.access.linear == info.linear
                     && next.access.byte == info.byte + 4
             });
@@ -1381,7 +1405,7 @@ impl FormulaDecoder {
         }
         out.entry = Entry {
             node: bound.node,
-            linear: self.bindings[bound.binding as usize].linear + info.linear,
+            linear: bound.linear + info.linear,
             byte_offset: info.byte,
         };
         out.identity = (bound.identity != NONE).then_some(bound.identity);
@@ -1459,10 +1483,6 @@ impl FormulaDecoder {
 impl FormulaDecoder {
     pub(crate) fn views(&self) -> &[EntityView] {
         &self.views
-    }
-
-    pub(crate) fn bindings(&self) -> &[Binding] {
-        &self.bindings
     }
 
     /// `(views, distinct word tables, view words)` for layout reports.

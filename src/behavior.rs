@@ -75,26 +75,6 @@ pub fn apply_scalar_read(access: Access, stored: &mut RegData, mask: RegData) ->
     value
 }
 
-/// `out` = new storage after writing `value` through `mask`. Only the first
-/// `words` limbs carry value.
-#[inline(always)]
-pub fn apply_wide_write(
-    access: Access,
-    out: &mut WideRegData,
-    current: &WideRegData,
-    value: &WideRegData,
-    mask: &WideRegData,
-    words: usize,
-) {
-    for i in 0..words {
-        out.set_word(
-            i,
-            apply_scalar_write(access, current.word(i), value.word(i), mask.word(i)),
-        );
-    }
-    clear_tail(out, words);
-}
-
 /// `out` = value read through `mask`; a clear-on-read access also clears `stored`.
 #[inline(always)]
 pub fn apply_wide_read(

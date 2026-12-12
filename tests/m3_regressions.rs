@@ -373,3 +373,99 @@ fn replaced_callback_destructors_can_reenter_live_registers() {
     assert_eq!(writes.get(), 1);
     assert_eq!(register.read(), 7);
 }
+
+#[test]
+fn narrow_lane_reads_follow_the_width_policy_of_the_generic_engine() {
+    // The three narrow sizes are legal, but only at the register base.
+    let base_only = RegisterAccessWidthPolicy { allowed: 7, alignment: RegisterAlignment::RegisterBase };
+    let build = |finish| {
+        let mut map = RegisterMap::<()>::new(64, "DEV").unwrap();
+        let register = map
+            .create_reg::<u32, 0>(RegDesc::new("R", 0, 32).access_widths(base_only).reset(0x1234_5678), None)
+            .unwrap();
+        let layout = address_space("ROOT").map(&view("R", 64).map_register(&register, 0, 0), 0, 0);
+        map.apply_layout(&layout).unwrap();
+        if finish {
+            map.finish().unwrap();
+        }
+        map
+    };
+    // An unfinished map with a layout always takes the generic engine.
+    let (fast, generic) = (build(true), build(false));
+    for size in [1, 2] {
+        for offset in 0..4 {
+            let expected = generic.try_mmio_read_sized(&mut (), offset, size);
+            assert_eq!(fast.try_mmio_read_sized(&mut (), offset, size), expected, "read {offset} x{size}");
+        }
+    }
+    assert_eq!(fast.try_mmio_read_sized(&mut (), 0, 1).value, 0x78);
+    assert_eq!(fast.try_mmio_read_sized(&mut (), 0, 2).value, 0x5678);
+    for offset in [1, 2, 3] {
+        assert_eq!(fast.try_mmio_read_sized(&mut (), offset, 1).result, RegMemTxResult::Unsupported);
+    }
+
+    // With naturally aligned sizes every lane of the word is readable.
+    let mut map = RegisterMap::<()>::new(64, "DEV").unwrap();
+    map.create_reg::<u32, 0>(
+        RegDesc::new("N", 0, 32).access_widths(RegisterAccessWidthPolicy::sizes_1_2_4()).reset(0x1234_5678),
+        None,
+    )
+    .unwrap();
+    map.finish().unwrap();
+    assert_eq!((0..4).map(|lane| map.try_mmio_read_sized(&mut (), lane, 1).value).collect::<Vec<_>>(), [0x78, 0x56, 0x34, 0x12]);
+    assert_eq!(map.try_mmio_read_sized(&mut (), 2, 2).value, 0x1234);
+}
+
+#[test]
+fn wide_beats_that_cross_a_limb_land_in_both_limbs() {
+    // The register starts 4 mod 8, so the 8-byte beat at 0x18 spans two of
+    // its limbs; the 4-byte beat at 0x24 reaches the top limb.
+    const LOW: u64 = 0x0123_4567_89ab_cdef;
+    const SPAN: u64 = 0xfedc_ba98_7654_3210;
+    const TOP: u64 = 0x5566_7788;
+    const SPANNED: [u64; 3] = [0x89ab_cdef | SPAN << 32, SPAN >> 32, 0];
+    const COMMITTED: [u64; 3] = [0x89ab_cdef | SPAN << 32, SPAN >> 32, TOP];
+    fn device(
+        policy: TransactionPolicy,
+        counted: bool,
+    ) -> (RegisterMap<Cell<u32>>, RegView<WideValue<160>, Cell<u32>>) {
+        let mut map = RegisterMap::<Cell<u32>>::new(0x40, "CROSS").unwrap();
+        let register = map.create_reg::<WideValue<160>, 0>(RegDesc::new("R", 0x14, 160).transaction(policy), None).unwrap();
+        register.write(WideValue::<160>::from_words(&[LOW, 0, 0]));
+        if counted {
+            register
+                .try_on_write(|ctx: &mut Cell<u32>, _old, _info| {
+                    ctx.set(ctx.get() + 1);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        map.finish().unwrap();
+        (map, register)
+    }
+
+    for (policy, staged) in [(TransactionPolicy::INDEPENDENT, false), (TransactionPolicy::LOW_TO_HIGH, true)] {
+        for counted in [false, true] {
+            let (map, register) = device(policy, counted);
+            let mut ctx = Cell::new(0);
+            assert!(map.try_mmio_write_sized(&mut ctx, 0x18, SPAN, 8).result == RegMemTxResult::Ok);
+            // A staged beat reaches storage and its callback with the commit.
+            let (spanned, writes) = if staged {
+                (WideValue::<160>::from_words(&[LOW, 0, 0]), 0)
+            } else {
+                (WideValue::<160>::from_words(&SPANNED), u32::from(counted))
+            };
+            assert_eq!((register.read(), ctx.get()), (spanned, writes));
+            assert!(map.try_mmio_write_sized(&mut ctx, 0x24, TOP, 4).result == RegMemTxResult::Ok);
+            // Only a commit notifies; the staged beat never does.
+            let commits = u32::from(counted) * if staged { 1 } else { 2 };
+            let committed = (WideValue::<160>::from_words(&COMMITTED), commits);
+            assert_eq!((register.read(), ctx.get()), committed);
+            // A snapshot read that does not start at the base is invalid.
+            if policy.read == ReadMode::Independent {
+                assert_eq!(map.try_mmio_read_sized(&mut ctx, 0x18, 8).value, SPAN);
+                assert_eq!(map.try_mmio_read_sized(&mut ctx, 0x24, 4).value, TOP);
+            }
+        }
+    }
+}

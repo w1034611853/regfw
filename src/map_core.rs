@@ -122,7 +122,7 @@ macro_rules! slot {
 
 /// Lookup, clearing and deferral of one slot list.
 macro_rules! slot_bindings {
-    ($has:ident, $clear:ident, $defer:ident, $require:ident, $slots:ident, $slot:ident, $callback:ty) => {
+    ($has:ident, $clear:ident, $defer:ident, $require:ident, $create:ident, $slots:ident, $slot:ident, $callback:ty) => {
         pub(crate) fn $require(&mut self, slot: u32) {
             self.$slots[slot as usize].required = true;
         }
@@ -135,20 +135,23 @@ macro_rules! slot_bindings {
             self.$slots.iter_mut().find(|slot| slot.key == key).and_then(|slot| slot.callback.take())
         }
 
-        /// Creates the slot when it is new and leaves it optional.
-        pub(crate) fn $defer(&mut self, key: FieldKeyId, name: &'static str) {
-            let index = match self.$slots.iter().position(|slot| slot.key == key) {
-                Some(index) => index,
+        pub(crate) fn $create(&mut self, key: FieldKeyId, name: &'static str) -> u32 {
+            match self.$slots.iter().position(|slot| slot.key == key) {
+                Some(index) => index as u32,
                 None => {
                     self.$slots.push($slot { key, name, callback: None, required: false, deferred: false });
-                    self.$slots.len() - 1
+                    (self.$slots.len() - 1) as u32
                 }
-            };
-            self.$slots[index].deferred = true;
+            }
+        }
+
+        /// Creates the slot when it is new and leaves it optional.
+        pub(crate) fn $defer(&mut self, key: FieldKeyId, name: &'static str) {
+            let index = self.$create(key, name);
+            self.$slots[index as usize].deferred = true;
         }
     };
 }
-
 
 slot!(IdentitySlot, IdentityResolverCallback);
 slot!(IndexSlot, IndexResolverCallback);
@@ -262,24 +265,9 @@ impl MapCore {
         self.arena.entities().map(|node| node as *const EntityState as NodePtr)
     }
 
-    slot_bindings!(has_identity_slot, clear_identity_slot, defer_identity_slot, require_identity_slot, identity_slots, IdentitySlot, IdentityResolverCallback);
-    slot_bindings!(has_index_slot, clear_index_slot, defer_index_slot, require_index_slot, index_slots, IndexSlot, IndexResolverCallback);
-    slot_bindings!(has_pre_slot, clear_pre_slot, defer_pre_slot, require_pre_slot, pre_slots, PreSlot, PreAccessCallback);
-
-    /// Creates or finds the keyed hook slot `key` names.
-    pub(crate) fn pre_access_slot(&mut self, key: FieldKeyId, name: &'static str) -> u32 {
-        let index = self.pre_slots.iter().position(|slot| slot.key == key).unwrap_or_else(|| {
-            self.pre_slots.push(PreSlot {
-                key,
-                name,
-                callback: None,
-                required: false,
-                deferred: false,
-            });
-            self.pre_slots.len() - 1
-        });
-        index as u32
-    }
+    slot_bindings!(has_identity_slot, clear_identity_slot, defer_identity_slot, require_identity_slot, identity_slot, identity_slots, IdentitySlot, IdentityResolverCallback);
+    slot_bindings!(has_index_slot, clear_index_slot, defer_index_slot, require_index_slot, index_slot, index_slots, IndexSlot, IndexResolverCallback);
+    slot_bindings!(has_pre_slot, clear_pre_slot, defer_pre_slot, require_pre_slot, pre_access_slot, pre_slots, PreSlot, PreAccessCallback);
 
     /// Adds a hook slot holding its own callback.
     pub(crate) fn add_pre_access_slot(&mut self, name: &'static str, callback: Option<PreAccessCallback>) -> u32 {
@@ -313,43 +301,6 @@ impl MapCore {
             ));
         }
         self.identities.push(window);
-    }
-
-    /// Creates or finds the keyed identity resolver slot `key` names.
-    pub(crate) fn identity_slot(&mut self, key: FieldKeyId, name: &'static str) -> u32 {
-        let index = self
-            .identity_slots
-            .iter()
-            .position(|slot| slot.key == key)
-            .unwrap_or_else(|| {
-                self.identity_slots.push(IdentitySlot {
-                    key,
-                    name,
-                    callback: None,
-                    required: false,
-                    deferred: false,
-                });
-                self.identity_slots.len() - 1
-            });
-        index as u32
-    }
-
-    /// Creates or finds the keyed index resolver slot `key` names.
-    pub(crate) fn index_slot(&mut self, key: FieldKeyId, name: &'static str) -> u32 {
-        let index = match self.index_slots.iter().position(|slot| slot.key == key) {
-            Some(index) => index,
-            None => {
-                self.index_slots.push(IndexSlot {
-                    key,
-                    name,
-                    callback: None,
-                    required: false,
-                    deferred: false,
-                });
-                self.index_slots.len() - 1
-            }
-        };
-        index as u32
     }
 
     /// Fails when the layout refers to a resolver or hook that is not bound.
@@ -403,7 +354,6 @@ impl MapCore {
         resolver.resolve(ctx, info, logical).map_err(Failure::from_error)
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Configuration, finish and reset

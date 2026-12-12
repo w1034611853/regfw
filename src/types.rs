@@ -868,46 +868,32 @@ pub struct AccessRoute {
 }
 
 impl AccessRoute {
-    pub const DIRECT: Self = Self {
-        kind: AccessRouteKind::Direct,
-        instance: 0,
-    };
-    pub const ALIAS: Self = Self {
-        kind: AccessRouteKind::Alias,
-        instance: 0,
-    };
+    pub const DIRECT: Self = Self::new(AccessRouteKind::Direct, 0);
+    pub const ALIAS: Self = Self::new(AccessRouteKind::Alias, 0);
 
     pub const fn vf_to_pf(instance: u32) -> Self {
-        Self {
-            kind: AccessRouteKind::VfToPf,
-            instance,
-        }
+        Self::new(AccessRouteKind::VfToPf, instance)
     }
 
     pub const fn pf_to_vf(instance: u32) -> Self {
-        Self {
-            kind: AccessRouteKind::PfToVf,
-            instance,
-        }
+        Self::new(AccessRouteKind::PfToVf, instance)
     }
 
     pub const fn vf_to_vf(instance: u32) -> Self {
-        Self {
-            kind: AccessRouteKind::VfToVf,
-            instance,
-        }
+        Self::new(AccessRouteKind::VfToVf, instance)
     }
 
     pub const fn pf_to_pf(instance: u32) -> Self {
-        Self {
-            kind: AccessRouteKind::PfToPf,
-            instance,
-        }
+        Self::new(AccessRouteKind::PfToPf, instance)
     }
 
     #[inline(always)]
     pub const fn is_direct(&self) -> bool {
         matches!(self.kind, AccessRouteKind::Direct)
+    }
+
+    const fn new(kind: AccessRouteKind, instance: u32) -> Self {
+        Self { kind, instance }
     }
 }
 
@@ -928,42 +914,14 @@ pub struct AliasAccessPolicy {
 }
 
 impl AliasAccessPolicy {
-    pub const READ_WRITE: Self = Self {
-        allow_read: true,
-        allow_write: true,
-        denied_read: DeniedAccessAction::Error,
-        denied_write: DeniedAccessAction::Error,
-    };
-    pub const READ_ONLY_IGNORE_WRITES: Self = Self {
-        allow_read: true,
-        allow_write: false,
-        denied_read: DeniedAccessAction::Error,
-        denied_write: DeniedAccessAction::Ignore,
-    };
-    pub const READ_ONLY_ERROR_WRITES: Self = Self {
-        allow_read: true,
-        allow_write: false,
-        denied_read: DeniedAccessAction::Error,
-        denied_write: DeniedAccessAction::Error,
-    };
-    pub const WRITE_ONLY_IGNORE_READS: Self = Self {
-        allow_read: false,
-        allow_write: true,
-        denied_read: DeniedAccessAction::Ignore,
-        denied_write: DeniedAccessAction::Error,
-    };
-    pub const WRITE_ONLY_ERROR_READS: Self = Self {
-        allow_read: false,
-        allow_write: true,
-        denied_read: DeniedAccessAction::Error,
-        denied_write: DeniedAccessAction::Error,
-    };
-    pub const NO_ACCESS: Self = Self {
-        allow_read: false,
-        allow_write: false,
-        denied_read: DeniedAccessAction::Error,
-        denied_write: DeniedAccessAction::Error,
-    };
+    const IGNORE: DeniedAccessAction = DeniedAccessAction::Ignore;
+    const ERROR: DeniedAccessAction = DeniedAccessAction::Error;
+    pub const READ_WRITE: Self = Self::new(true, true, Self::ERROR, Self::ERROR);
+    pub const READ_ONLY_IGNORE_WRITES: Self = Self::new(true, false, Self::ERROR, Self::IGNORE);
+    pub const READ_ONLY_ERROR_WRITES: Self = Self::new(true, false, Self::ERROR, Self::ERROR);
+    pub const WRITE_ONLY_IGNORE_READS: Self = Self::new(false, true, Self::IGNORE, Self::ERROR);
+    pub const WRITE_ONLY_ERROR_READS: Self = Self::new(false, true, Self::ERROR, Self::ERROR);
+    pub const NO_ACCESS: Self = Self::new(false, false, Self::ERROR, Self::ERROR);
 
     /// A view nested in another keeps only what both allow.
     pub(crate) const fn intersect(self, b: Self) -> Self {
@@ -990,6 +948,15 @@ impl AliasAccessPolicy {
                 b.allow_write,
                 b.denied_write,
             ),
+        }
+    }
+
+    const fn new(read: bool, write: bool, denied_read: DeniedAccessAction, denied_write: DeniedAccessAction) -> Self {
+        Self {
+            allow_read: read,
+            allow_write: write,
+            denied_read,
+            denied_write,
         }
     }
 }
@@ -1051,25 +1018,13 @@ impl AccessIdentity {
 
 /// Full values of one access to a wide register. The scalar fields of
 /// [`RegAccessInfo`] hold the low 64 bits of the same data.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WideAccessValues {
     pub raw_data: WideRegData,
     pub bus_data: WideRegData,
     pub bus_mask: WideRegData,
     pub stored_before: WideRegData,
     pub stored_after: WideRegData,
-}
-
-impl Default for WideAccessValues {
-    fn default() -> Self {
-        Self {
-            raw_data: WideRegData::ZERO,
-            bus_data: WideRegData::ZERO,
-            bus_mask: WideRegData::ZERO,
-            stored_before: WideRegData::ZERO,
-            stored_after: WideRegData::ZERO,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

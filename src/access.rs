@@ -9,6 +9,20 @@
 use std::cell::Cell;
 use std::ptr;
 
+use crate::access_info::{AccessScratch, MappedAccessFrame, RegAccessInfo, ScalarAccessFrame};
+use crate::behavior::Access;
+use crate::behavior::{apply_mixed_read, apply_mixed_write, apply_scalar_read, apply_scalar_write};
+use crate::callback::CtxPtr;
+use crate::decoder::{self, AliasEntry, MountContext, Path, PreparedHit};
+use crate::entity::EntityState;
+use crate::map_core::{hlog_enabled, hlog_write, IdentityWindow, MapCore, LOG_DEBUG, LOG_ERROR, LOG_TRACE, LOG_WARN};
+use crate::types::*;
+use crate::wide_access;
+
+const LOG_OFF: u32 = 6;
+
+/// Marks a dispatch on a map that is not frozen yet, so that registration
+/// APIs can refuse binding changes while callbacks run.
 struct DispatchGuard<'a>(&'a Cell<u32>);
 
 impl<'a> DispatchGuard<'a> {
@@ -24,18 +38,6 @@ impl Drop for DispatchGuard<'_> {
     }
 }
 
-use crate::access_info::{AccessScratch, MappedAccessFrame, RegAccessInfo, ScalarAccessFrame};
-use crate::behavior::Access;
-use crate::behavior::{apply_mixed_read, apply_mixed_write, apply_scalar_read, apply_scalar_write};
-use crate::callback::CtxPtr;
-use crate::decoder::{self, AliasEntry, MountContext, Path, PreparedHit};
-use crate::entity::EntityState;
-use crate::map_core::{hlog_enabled, hlog_write, IdentityWindow, MapCore, LOG_DEBUG, LOG_ERROR, LOG_TRACE, LOG_WARN};
-use crate::types::*;
-use crate::wide_access;
-
-const LOG_OFF: u32 = 6;
-
 #[inline(always)]
 pub(crate) fn size_bit(size: u8) -> u8 {
     match size {
@@ -47,17 +49,23 @@ pub(crate) fn size_bit(size: u8) -> u8 {
     }
 }
 
+/// Whether a register of `value_bytes` with this width policy serves `size`
+/// bytes that start at byte `offset` of the register. Every route asks this
+/// one question, so the fast paths cannot accept what the generic path denies.
+#[inline(always)]
+pub(crate) fn covers(widths: RegisterAccessWidthPolicy, value_bytes: u32, offset: u32, size: u8) -> bool {
+    widths.allows(size)
+        && offset + u32::from(size) <= value_bytes
+        && (widths.alignment != RegisterAlignment::RegisterBase || offset == 0)
+}
+
 pub(crate) fn validate_geometry(
     widths: RegisterAccessWidthPolicy,
     value_bytes: u32,
     offset: u32,
     size: u8,
 ) -> Result<(), Failure> {
-    let valid = widths.allows(size)
-        && offset <= value_bytes
-        && u32::from(size) <= value_bytes - offset
-        && (widths.alignment != RegisterAlignment::RegisterBase || offset == 0);
-    if valid {
+    if covers(widths, value_bytes, offset, size) {
         Ok(())
     } else {
         Err(Failure::new(ErrorKind::Unsupported, "register width/alignment denied"))
@@ -134,31 +142,64 @@ fn read_value(node: &EntityState, ctx: CtxPtr, stored: &mut RegData, mask: RegDa
     }
 }
 
+/// Stores or loads a whole element of a register without callbacks or
+/// logging. Only the scalar and mapped paths call this, and both admit a
+/// built-in register of 1, 2, 4 or 8 bytes alone
+/// (`FormulaDecoder::prepare_fast_paths`).
+#[inline(always)]
+fn plain_scalar<const WRITE: bool>(node: &EntityState, value: RegData, linear: u32) -> (RegData, RegMemTxResult) {
+    let builtin = node.builtin;
+    if WRITE {
+        if builtin == Access::Rw {
+            let before = node.read_scalar(linear);
+            let mask = node.writable_mask;
+            node.write_scalar(linear, (before & !mask) | (value & mask));
+            return (0, RegMemTxResult::Ok);
+        }
+    } else if matches!(builtin, Access::Rw | Access::Ro) {
+        return (node.read_scalar(linear), RegMemTxResult::Ok);
+    }
+    // Clear- and set-on-write, write-only, clear-on-read and read-only registers.
+    let before = node.read_scalar(linear);
+    if WRITE {
+        if builtin == Access::Ro {
+            return (0, RegMemTxResult::Ignored);
+        }
+        node.write_scalar(linear, apply_scalar_write(builtin, before, value, node.writable_mask));
+        return (0, RegMemTxResult::Ok);
+    }
+    let mut stored = before;
+    let returned = apply_scalar_read(builtin, &mut stored, node.value_mask()) & node.value_mask();
+    if stored != before {
+        node.write_scalar(linear, stored);
+    }
+    (returned, RegMemTxResult::Ok)
+}
+
 // ---------------------------------------------------------------------------
 // Entry points and fast paths
 // ---------------------------------------------------------------------------
 
 impl MapCore {
+    /// Write of a finished map. Its bindings are frozen, so the access needs
+    /// no guard against registration while it runs.
     #[inline(always)]
     pub(crate) fn mmio_write(&self, ctx: CtxPtr, address: u64, value: RegData, size: u8) -> RegMmioWriteResult {
-        let _dispatch = DispatchGuard::new(&self.dispatch_depth);
-        if size_bit(size) == 0 {
-            return RegMmioWriteResult { result: RegMemTxResult::Unsupported };
+        if !self.finalized {
+            return self.unfinished_write(ctx, address, value, size);
         }
-        if size < 8 && size_bit(size) != 0 && (value >> (size * 8)) != 0 && self.log_enabled(LOG_WARN) {
-            self.warn_truncated_write(address, value, size);
-        }
+        self.warn_if_truncated(address, value, size);
         match self.fast::<true>(ctx, address, value, size) {
             Fast::Done(_, result) => RegMmioWriteResult { result },
             Fast::Slow(selected) => self.write_slow(ctx, address, value, size, selected),
         }
     }
 
+    /// Read of a finished map; see `mmio_write`.
     #[inline(always)]
     pub(crate) fn mmio_read(&self, ctx: CtxPtr, address: u64, size: u8) -> RegMmioReadResult {
-        let _dispatch = DispatchGuard::new(&self.dispatch_depth);
-        if size_bit(size) == 0 {
-            return RegMmioReadResult { value: 0, result: RegMemTxResult::Unsupported };
+        if !self.finalized {
+            return self.unfinished_read(ctx, address, size);
         }
         match self.fast::<false>(ctx, address, 0, size) {
             Fast::Done(value, result) => RegMmioReadResult { value, result },
@@ -166,24 +207,49 @@ impl MapCore {
         }
     }
 
+    /// Write of a map that is not frozen yet: every access takes the generic
+    /// path, and bindings stay frozen while this one runs.
+    #[cold]
+    #[inline(never)]
+    fn unfinished_write(&self, ctx: CtxPtr, address: u64, value: RegData, size: u8) -> RegMmioWriteResult {
+        let _dispatch = DispatchGuard::new(&self.dispatch_depth);
+        if size_bit(size) == 0 {
+            return RegMmioWriteResult { result: RegMemTxResult::Unsupported };
+        }
+        self.warn_if_truncated(address, value, size);
+        self.write_slow(ctx, address, value, size, AliasEntry::hole(address))
+    }
+
+    /// Read of a map that is not frozen yet; see `unfinished_write`.
+    #[cold]
+    #[inline(never)]
+    fn unfinished_read(&self, ctx: CtxPtr, address: u64, size: u8) -> RegMmioReadResult {
+        let _dispatch = DispatchGuard::new(&self.dispatch_depth);
+        if size_bit(size) == 0 {
+            return RegMmioReadResult { value: 0, result: RegMemTxResult::Unsupported };
+        }
+        self.read_slow(ctx, address, size, AliasEntry::hole(address))
+    }
+
     /// Tries the routes that need no access info. A fast path only serves a
-    /// whole-register access of 1, 2 or 4 bytes at a word-aligned address.
+    /// whole-register access of 1, 2, 4 or 8 bytes at an address aligned to
+    /// its size, or a 1 or 2 byte read inside a 4 byte register. An access
+    /// of a size no register can hold ends as `Unsupported` once it reaches
+    /// the generic path.
     #[inline(always)]
     fn fast<const WRITE: bool>(&self, ctx: CtxPtr, address: u64, value: RegData, size: u8) -> Fast {
         let value = value & low_mask(u32::from(size) * 8);
-        // Anything but a word-aligned 1, 2 or 4 byte access is validated by
-        // the generic path, which reports alignment before it decodes.
-        if !self.finalized || address & 3 != 0 || (size == 8 && address & 7 != 0) {
+        if address & u64::from(size - 1) != 0 {
             return Fast::Slow(AliasEntry::hole(address));
         }
         let Some(decoder) = &self.formula else {
             return Fast::Slow(AliasEntry::hole(address));
         };
-        let Some(hit) = decoder.find(address) else {
+        let Some(hit) = decoder.find(address & !3) else {
             return self.decode_failure::<WRITE>(address, value, size);
         };
-        let context = hit.context;
-        if size == context.fast_size {
+        let context = hit.context();
+        if address & 3 == 0 && size == context.fast_size {
             let path = if WRITE {
                 context.write_path
             } else {
@@ -193,7 +259,7 @@ impl MapCore {
                 return self.mapped_scalar::<WRITE>(ctx, address, value, hit);
             }
             if path == Path::Scalar {
-                let linear = decoder.bindings()[context.binding as usize].linear + hit.access.linear;
+                let linear = context.linear + hit.access.linear;
                 if let Some(result) =
                     self.fast_scalar::<WRITE>(ctx, address, value, context, linear, hit.canonical(address))
                 {
@@ -201,16 +267,35 @@ impl MapCore {
                 }
             }
         }
+        if !WRITE && size <= 2 && context.fast_size == 4 && context.read_path == Path::Scalar {
+            let node = context.entity();
+            let offset = (address & 3) as u32;
+            if covers(node.widths, node.value_bytes, offset, size)
+                && matches!(node.builtin, Access::Rw | Access::Ro)
+                && !node.observed::<false>()
+                && self.access_log_level(node) == LOG_OFF
+            {
+                let linear = context.linear + hit.access.linear;
+                let shift = offset * 8;
+                let value = u64::from(node.read32(linear) >> shift) & low_mask(u32::from(size) * 8);
+                return Fast::Done(value, RegMemTxResult::Ok);
+            }
+        }
         // A generic access reuses the decoded entry.
         let mut selected = AliasEntry::hole(address);
-        decoder.fill(hit, address, &mut selected);
+        decoder.fill_lane(hit, address & !3, size, &mut selected);
         Fast::Slow(selected)
     }
 
+    /// Ends an access that no view maps. A size no register can hold was
+    /// never a decode problem.
     #[cold]
     #[inline(never)]
     fn decode_failure<const WRITE: bool>(&self, address: u64, value: RegData, size: u8) -> Fast {
         let invalid = if WRITE { 0 } else { invalid_read(size) };
+        if size_bit(size) == 0 {
+            return Fast::Done(0, RegMemTxResult::Unsupported);
+        }
         if self.logger.is_null() {
             return Fast::Done(invalid, RegMemTxResult::DecodeError);
         }
@@ -241,39 +326,16 @@ impl MapCore {
         if !self.logger.is_null() && self.access_log_level(node) != LOG_OFF {
             return None;
         }
-        if WRITE && node.plain_ro() {
+        // A built-in read-only register ignores a write before its callbacks run.
+        if WRITE && node.builtin == Access::Ro {
             return Some((0, RegMemTxResult::Ignored));
         }
-        let observed = if WRITE {
-            node.has_on_write()
-        } else {
-            node.has_read() || node.has_on_read_complete()
-        };
-        if !observed {
-            return Some(self.plain_scalar::<WRITE>(node, value, linear));
+        if !node.observed::<WRITE>() {
+            return Some(plain_scalar::<WRITE>(node, value, linear));
         }
         let before = node.read_scalar(linear);
         let mut frame = ScalarAccessFrame::new(site, address, if WRITE { value } else { 0 }, before, kind_of::<WRITE>(), linear, target);
         Some(self.execute_scalar::<WRITE>(ctx, node, linear, &mut frame, value))
-    }
-
-    /// Stores or loads an element without callbacks or logging.
-    #[inline(always)]
-    fn plain_scalar<const WRITE: bool>(&self, node: &EntityState, value: RegData, linear: u32) -> (RegData, RegMemTxResult) {
-        let before = node.read_scalar(linear);
-        if WRITE {
-            if node.builtin == Access::Ro && node.custom().is_none() {
-                return (0, RegMemTxResult::Ignored);
-            }
-            node.write_scalar(linear, apply_scalar_write(node.builtin, before, value, node.writable_mask));
-            return (0, RegMemTxResult::Ok);
-        }
-        let mut stored = before;
-        let returned = apply_scalar_read(node.builtin, &mut stored, node.value_mask()) & node.value_mask();
-        if stored != before {
-            node.write_scalar(linear, stored);
-        }
-        (returned, RegMemTxResult::Ok)
     }
 
     /// Applies the behavior of a whole-register access and runs the
@@ -381,7 +443,6 @@ impl MapCore {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // Mapped path
 // ---------------------------------------------------------------------------
@@ -392,9 +453,9 @@ impl MapCore {
     /// built-in register of the same native size.
     #[inline(never)]
     fn mapped_scalar<const WRITE: bool>(&self, ctx: CtxPtr, address: u64, value: RegData, source: PreparedHit<'_>) -> Fast {
-        let (kind, size) = (kind_of::<WRITE>(), source.context.fast_size);
+        let (kind, size) = (kind_of::<WRITE>(), source.context().fast_size);
         let invalid = invalid_read(size);
-        let origin = source.context;
+        let origin = source.context();
         let source_address = source.canonical(address);
         let mut target = source;
         let mut target_address = source_address;
@@ -428,35 +489,29 @@ impl MapCore {
                 target = source.redirected(views, id);
                 target_address = target.canonical(bus);
                 if route.is_direct() {
-                    route = target.context.route;
+                    route = target.context().route;
                 }
-                policy = policy.intersect(target.context.policy);
+                policy = policy.intersect(target.context().policy);
                 if instance.is_none() {
                     instance = Some(request.request_id);
                 }
-                used |= target.context.used;
+                used |= target.context().used;
             }
         }
-        let bound = target.context;
+        let bound = target.context();
         let node = bound.entity();
-        let requested = self.formula.as_ref().expect("a layout is installed").bindings()[bound.binding as usize].linear
-            + target.access.linear;
+        let requested = bound.linear + target.access.linear;
         let plan = node.single_index.as_ref();
         let allowed = if WRITE { policy.allow_write } else { policy.allow_read };
-        if WRITE && allowed && node.plain_ro() {
+        if WRITE && allowed && node.builtin == Access::Ro {
             return Fast::Done(0, RegMemTxResult::Ignored);
         }
         let hooks = self.pre_access.is_some() || bound.pre_access.is_some();
-        let observed = if WRITE {
-            node.has_on_write()
-        } else {
-            node.has_read() || node.has_on_read_complete()
-        };
-        let unobserved = !hooks && !observed;
+        let unobserved = !hooks && !node.observed::<WRITE>();
         let quiet = self.access_log_level(node) == LOG_OFF;
         let logical_before = node.read_scalar(requested);
         if plan.is_none() && allowed && unobserved && quiet {
-            let result = self.plain_scalar::<WRITE>(node, value, requested);
+            let result = plain_scalar::<WRITE>(node, value, requested);
             return Fast::Done(if WRITE { 0 } else { result.0 }, result.1);
         }
         let logical = plan.map_or(0, |plan| node.coordinate(requested, plan.site.dimension));
@@ -544,7 +599,7 @@ impl MapCore {
                 }
             }
             if unobserved && quiet {
-                let result = self.plain_scalar::<WRITE>(node, value, linear);
+                let result = plain_scalar::<WRITE>(node, value, linear);
                 return Fast::Done(if WRITE { 0 } else { result.0 }, result.1);
             }
             mapped.linear = linear;
@@ -736,8 +791,8 @@ impl MapCore {
         info.source_instance = instance.or(target.instance);
         info.is_alias = used;
         info.identity = identity;
-        info.index_fields.borrow(&mut scratch.index);
-        info.mapped_fields.borrow(&mut scratch.mapped);
+        info.index_fields.borrow(scratch.index.as_mut_ptr());
+        info.mapped_fields.borrow(scratch.mapped.as_mut_ptr());
         Ok(Resolution {
             policy,
             pre_access: target.pre_access,
@@ -916,21 +971,22 @@ impl MapCore {
 impl MapCore {
     /// Generic read: full access info, transaction or wide handling, hooks,
     /// behavior and callbacks.
-    #[cold]
     #[inline(never)]
     fn read_slow(&self, ctx: CtxPtr, address: u64, size: u8, selected: AliasEntry) -> RegMmioReadResult {
+        if size_bit(size) == 0 {
+            return RegMmioReadResult { value: 0, result: RegMemTxResult::Unsupported };
+        }
         let kind = RegTransactionKind::Read;
         let invalid = invalid_read(size);
         let mut scratch = AccessScratch::new();
-        let mut r = match self.resolve(ctx, address, size, kind, 0, selected, &mut scratch) {
-            Ok(resolution) => resolution,
-            Err(failure) => {
-                return RegMmioReadResult {
-                    value: invalid,
-                    result: self.request_error(kind, address, 0, size, &failure),
-                };
-            }
-        };
+        let mut resolution = self.resolve(ctx, address, size, kind, 0, selected, &mut scratch);
+        if let Err(failure) = &resolution {
+            return RegMmioReadResult {
+                value: invalid,
+                result: self.request_error(kind, address, 0, size, failure),
+            };
+        }
+        let mut r = resolution.as_mut().expect("resolution error handled");
         let node = r.node;
         if !r.policy.allow_read {
             self.log_denied(&r, "alias read denied", 0);
@@ -999,19 +1055,20 @@ impl MapCore {
 
     /// Generic write: full access info, policy, transaction or wide handling,
     /// hooks, behavior and callbacks.
-    #[cold]
     #[inline(never)]
     fn write_slow(&self, ctx: CtxPtr, address: u64, value: RegData, size: u8, selected: AliasEntry) -> RegMmioWriteResult {
+        if size_bit(size) == 0 {
+            return RegMmioWriteResult { result: RegMemTxResult::Unsupported };
+        }
         let kind = RegTransactionKind::Write;
         let mut scratch = AccessScratch::new();
-        let mut r = match self.resolve(ctx, address, size, kind, value, selected, &mut scratch) {
-            Ok(resolution) => resolution,
-            Err(failure) => {
-                return RegMmioWriteResult {
-                    result: self.request_error(kind, address, value, size, &failure),
-                };
-            }
-        };
+        let mut resolution = self.resolve(ctx, address, size, kind, value, selected, &mut scratch);
+        if let Err(failure) = &resolution {
+            return RegMmioWriteResult {
+                result: self.request_error(kind, address, value, size, failure),
+            };
+        }
+        let mut r = resolution.as_mut().expect("resolution error handled");
         let node = r.node;
         if !r.policy.allow_write {
             self.log_denied(&r, "alias write denied", value);
@@ -1063,7 +1120,6 @@ impl MapCore {
             result: RegMemTxResult::Ok,
         }
     }
-
 }
 
 // ---------------------------------------------------------------------------
@@ -1077,6 +1133,19 @@ impl MapCore {
     pub(crate) fn log_enabled(&self, level: u32) -> bool {
         // SAFETY: `logger` is null or a live hlog logger handle.
         !self.logger.is_null() && unsafe { hlog_enabled(self.logger, level) }
+    }
+
+    /// Whether a logger is attached and lets a record through.
+    #[inline(always)]
+    pub(crate) fn logging(&self) -> bool {
+        !self.logger.is_null() && self.logs()
+    }
+
+    /// Whether any level the engine logs at is enabled.
+    #[cold]
+    #[inline(never)]
+    fn logs(&self) -> bool {
+        [LOG_TRACE, LOG_DEBUG, LOG_WARN, LOG_ERROR].iter().any(|&level| self.log_enabled(level))
     }
 
     /// Level a register access logs at; `LOG_OFF` when nothing is emitted.
@@ -1174,6 +1243,20 @@ impl MapCore {
                 "write value exceeds access size; high bits discarded (addr=0x{address:08x} size={size}B)"
             ),
         );
+    }
+
+    /// Logs a write whose value does not fit its access size. The logger
+    /// pointer is tested first, so a map without a logger only loads it.
+    #[inline(always)]
+    fn warn_if_truncated(&self, address: u64, value: RegData, size: u8) {
+        if !self.logger.is_null()
+            && size < 8
+            && size_bit(size) != 0
+            && value >> (size * 8) != 0
+            && self.log_enabled(LOG_WARN)
+        {
+            self.warn_truncated_write(address, value, size);
+        }
     }
 }
 

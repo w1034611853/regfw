@@ -266,6 +266,7 @@ pub(crate) fn pre_access_callback<Ctx: 'static, F: Fn(&mut Ctx, &RegAccessInfo) 
     }
     PreAccessCallback::new(f, call::<Ctx, F>)
 }
+
 pub(crate) type IdentityResolverCallback = Erased<IdentityCall>;
 pub(crate) type ConditionCallback = Erased<ConditionCall>;
 pub(crate) type ScalarWriteBehavior = Erased<ScalarWriteCall>;
@@ -318,30 +319,14 @@ impl ScalarReadSource {
 }
 
 /// `on_read` of a wide register.
-pub(crate) struct WideReadSource {
-    storage: CallbackStorage,
-    full: unsafe fn(*mut (), CtxPtr, &WideRegData, &RegAccessInfo) -> Result<WideRegData, Error>,
-}
+type WideReadSourceCall = unsafe fn(*mut (), CtxPtr, &WideRegData, &RegAccessInfo) -> Result<WideRegData, Error>;
 
-impl WideReadSource {
-    pub(crate) fn new<F>(
-        value: F,
-        full: unsafe fn(*mut (), CtxPtr, &WideRegData, &RegAccessInfo) -> Result<WideRegData, Error>,
-    ) -> Self {
-        Self {
-            storage: CallbackStorage::new(value),
-            full,
-        }
-    }
+pub(crate) type WideReadSource = Erased<WideReadSourceCall>;
 
-    pub(crate) fn call(
-        &self,
-        ctx: CtxPtr,
-        value: &WideRegData,
-        info: &RegAccessInfo,
-    ) -> Result<WideRegData, Error> {
+impl Erased<WideReadSourceCall> {
+    pub(crate) fn call(&self, ctx: CtxPtr, value: &WideRegData, info: &RegAccessInfo) -> Result<WideRegData, Error> {
         // SAFETY: callers pass the ctx type the adapter was registered with.
-        unsafe { (self.full)(self.storage.get(), ctx, value, info) }
+        unsafe { (self.call)(self.get(), ctx, value, info) }
     }
 }
 
@@ -391,25 +376,14 @@ impl EventCallback {
 }
 
 /// `on_write` or `on_read_complete` of a wide register.
-pub(crate) struct WideEventCallback {
-    storage: CallbackStorage,
-    full: unsafe fn(*mut (), CtxPtr, &WideRegData, &RegAccessInfo) -> Result<(), Error>,
-}
+type WideEventCall = unsafe fn(*mut (), CtxPtr, &WideRegData, &RegAccessInfo) -> Result<(), Error>;
 
-impl WideEventCallback {
-    pub(crate) fn new<F>(
-        value: F,
-        full: unsafe fn(*mut (), CtxPtr, &WideRegData, &RegAccessInfo) -> Result<(), Error>,
-    ) -> Self {
-        Self {
-            storage: CallbackStorage::new(value),
-            full,
-        }
-    }
+pub(crate) type WideEventCallback = Erased<WideEventCall>;
 
+impl Erased<WideEventCall> {
     pub(crate) fn call(&self, ctx: CtxPtr, value: &WideRegData, info: &RegAccessInfo) -> Result<(), Error> {
         // SAFETY: callers pass the ctx type the adapter was registered with.
-        unsafe { (self.full)(self.storage.get(), ctx, value, info) }
+        unsafe { (self.call)(self.get(), ctx, value, info) }
     }
 }
 

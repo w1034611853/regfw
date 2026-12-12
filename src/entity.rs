@@ -162,13 +162,22 @@ impl Default for TransactionState {
 }
 
 impl TransactionState {
-    /// True while any multi-beat state must be kept.
+    /// Lands a write beat of `limbs` limbs starting at `limb`: its bits join
+    /// the pending value and the write mask.
     #[inline(always)]
-    pub(crate) fn is_active(&self, words: usize) -> bool {
-        self.has_read_snapshot
-            || self.latch.is_some()
-            || !self.read_source_ok
-            || !self.write_mask.is_zero(words)
+    pub(crate) fn stage(&mut self, limb: usize, mask: &[RegData], data: &[RegData]) {
+        for i in 0..mask.len() {
+            let at = limb + i;
+            self.write_pending.0[at] = (self.write_pending.0[at] & !mask[i]) | (data[i] & mask[i]);
+            self.write_mask.0[at] |= mask[i];
+        }
+    }
+
+    /// Forgets the staged write once the storage holds it.
+    #[inline(always)]
+    pub(crate) fn drop_staged(&mut self, words: usize) {
+        self.write_pending.0[..words].fill(0);
+        self.write_mask.0[..words].fill(0);
     }
 }
 
@@ -507,18 +516,38 @@ pub(crate) struct EntityCallbacks {
 }
 
 /// Runtime state of one register; its array elements share it.
+///
+/// The fields an access of a finished map reads come first, so one fast-path
+/// access touches one cache line of the register besides its storage and the
+/// decoder tables.
+#[repr(C)]
 pub(crate) struct EntityState {
     // Written on the MMIO path.
     /// Element storage; each word is independently mutable during serialized access.
     pub(crate) storage: Box<[Cell<u64>]>,
-    /// Sorted `(element, state)` of the elements with in-flight multi-beat state.
-    /// Allocated when the first multi-beat transaction starts.
+    // Immutable after creation.
+    pub(crate) writable_mask: RegData,
+    pub(crate) value_bits: u32,
+    pub(crate) value_bytes: u32,
+    pub(crate) log_policy: LogPolicy,
+    pub(crate) widths: RegisterAccessWidthPolicy,
+    // Frozen at finish.
+    pub(crate) builtin: Access,
+    /// Events that have a callback: bit 0 read, bit 1 write, bit 2 read
+    /// completion.
+    pub(crate) observed: u8,
+    /// Native access size served by the fast path: 1, 2, 4 or 8; 0 when none.
+    pub(crate) fast_size: u8,
+    /// Fast path directions: bit 0 read, bit 1 write.
+    pub(crate) fast_directions: u8,
+
+    // Written on the MMIO path.
+    /// Sorted `(element, state)` of the elements that have run a multi-beat
+    /// beat. Allocated when the first one starts; a drained slot stays in
+    /// place, as C++ gives every element its state up front.
     pub(crate) transactions: UnsafeCell<Vec<(u32, TransactionState)>>,
     pub(crate) generation: Cell<u64>,
     // Immutable after creation.
-    pub(crate) value_bytes: u32,
-    pub(crate) value_bits: u32,
-    pub(crate) writable_mask: RegData,
     pub(crate) reset_value: RegData,
     pub(crate) dims: [u32; MAX_REG_DIMS],
     /// `linear / multipliers[d] % dims[d]` is coordinate `d` of an element.
@@ -527,27 +556,25 @@ pub(crate) struct EntityState {
     pub(crate) count: u32,
     pub(crate) reset_domains: ResetDomains,
     pub(crate) reset_scope: ResetScope,
-    pub(crate) widths: RegisterAccessWidthPolicy,
     pub(crate) transaction_policy: TransactionPolicy,
-    pub(crate) log_policy: LogPolicy,
     pub(crate) snapshot: SnapshotMeta,
     pub(crate) instance: Option<u32>,
     pub(crate) id: u32,
     pub(crate) name: String,
     pub(crate) layout: RegViewLayout,
     // Frozen at finish.
-    pub(crate) builtin: Access,
     pub(crate) rules: Option<Box<[AccessRule]>>,
     pub(crate) callbacks: UnsafeCell<EntityCallbacks>,
     /// Owned by the entity; empty for registers of 64 bits or less.
     pub(crate) wide: Option<Box<UnsafeCell<WideNode>>>,
     pub(crate) single_index: Option<Box<SingleIndexPlan>>,
     pub(crate) derivations: Vec<Derivation>,
-    /// Native access size served by the fast path: 1, 2 or 4; 0 when none.
-    pub(crate) fast_size: u8,
-    /// Fast path directions: bit 0 read, bit 1 write.
-    pub(crate) fast_directions: u8,
 }
+
+/// Bits of `EntityState::observed`.
+pub(crate) const OBSERVED_READ: u8 = 1;
+pub(crate) const OBSERVED_WRITE: u8 = 2;
+pub(crate) const OBSERVED_COMPLETE: u8 = 4;
 
 fn overflow() -> Error {
     Error::configuration("register address overflow")
@@ -702,9 +729,9 @@ impl EntityState {
             storage,
             transactions: UnsafeCell::new(Vec::new()),
             generation: Cell::new(0),
+            writable_mask: mask_wide.low_u64() & value_mask,
             value_bytes,
             value_bits: bits,
-            writable_mask: mask_wide.low_u64() & value_mask,
             reset_value: reset_wide.low_u64() & value_mask,
             dims: full_dims,
             multipliers,
@@ -715,6 +742,10 @@ impl EntityState {
             widths: spec.access_widths,
             transaction_policy,
             log_policy: spec.log,
+            builtin,
+            observed: 0,
+            fast_size: 0,
+            fast_directions: 0,
             snapshot: SnapshotMeta {
                 stable_id,
                 order: spec.order,
@@ -724,7 +755,6 @@ impl EntityState {
             id,
             name,
             layout,
-            builtin,
             rules,
             callbacks: UnsafeCell::new(EntityCallbacks {
                 custom: None,
@@ -735,23 +765,24 @@ impl EntityState {
             wide,
             single_index: None,
             derivations: Vec::new(),
-            fast_size: 0,
-            fast_directions: 0,
         })
     }
 
     // ---- traits ----
 
-    /// Freezes what the fast path may serve: the native access size and the
-    /// directions that need neither transaction state nor the generic pipeline.
+    /// Freezes what the fast path may serve: the native access size, the
+    /// directions that need neither transaction state nor the generic
+    /// pipeline, and the events that have a callback.
     pub(crate) fn prepare_fast_path(&mut self) {
+        self.observed = u8::from(self.has_read())
+            | (u8::from(self.has_on_write()) << 1)
+            | (u8::from(self.has_on_read_complete()) << 2);
         self.fast_size = match self.value_bytes {
-            1 | 2 | 4 => self.value_bytes as u8,
+            1 | 2 | 4 | 8 => self.value_bytes as u8,
             _ => 0,
         };
         self.fast_directions = 0;
-        let observed = self.has_read() || self.has_on_write() || self.has_on_read_complete();
-        if self.fast_size == 0 || !self.is_builtin() || observed || !self.widths.allows(self.fast_size) {
+        if self.fast_size == 0 || !self.is_builtin() || !self.widths.allows(self.fast_size) {
             self.fast_size = 0;
             return;
         }
@@ -801,6 +832,14 @@ impl EntityState {
     #[inline(always)]
     pub(crate) fn custom(&self) -> Option<&CustomBehavior> {
         self.callbacks().custom.as_deref()
+    }
+
+    /// Whether an access of the finished register runs a callback: a write
+    /// asks for `on_write`, a read for `on_read` or its completion. No
+    /// callback can be bound once the map is finished.
+    #[inline(always)]
+    pub(crate) fn observed<const WRITE: bool>(&self) -> bool {
+        self.observed & if WRITE { OBSERVED_WRITE } else { OBSERVED_READ | OBSERVED_COMPLETE } != 0
     }
 
     #[inline(always)]
@@ -905,6 +944,12 @@ impl EntityState {
         &self.storage[index as usize * self.limbs() + word]
     }
 
+    /// Low 32 bits of an element that stores one word per element.
+    #[inline(always)]
+    pub(crate) fn read32(&self, index: u32) -> u32 {
+        self.storage_word(index, 0).get() as u32
+    }
+
     #[inline(always)]
     pub(crate) fn read_scalar(&self, index: u32) -> RegData {
         self.storage_word(index, 0).get() & self.value_mask()
@@ -930,6 +975,24 @@ impl EntityState {
         }
     }
 
+    /// Lets the bus write `data` under `mask` to limb `first` and the limbs
+    /// after it of a built-in register. Each written bit passes through the
+    /// behavior of the register; the other bits keep their value.
+    pub(crate) fn commit_limbs(&self, index: u32, first: usize, mask: &[RegData], data: &[RegData]) {
+        let (words, wide) = (self.limbs(), self.wide());
+        // Only the top limb can be narrower than 64 bits.
+        let top = low_mask(self.value_bits - (words as u32 - 1) * 64);
+        for (i, (mask, data)) in mask.iter().zip(data).enumerate() {
+            let at = first + i;
+            let mask = mask & wide.map_or(self.writable_mask, |wide| wide.writable_mask.0[at]);
+            let old = self.storage_word(index, at).get();
+            let input = (old & !mask) | (data & mask);
+            let written = behavior::apply_scalar_write(self.builtin, old, input, mask) & mask;
+            let value_mask = if at + 1 == words { top } else { u64::MAX };
+            self.storage_word(index, at).set(((old & !mask) | written) & value_mask);
+        }
+    }
+
     /// Restores the reset value of every element and drops in-flight transactions.
     pub(crate) fn reset(&self) {
         self.generation.set(self.generation.get().wrapping_add(1));
@@ -943,6 +1006,9 @@ impl EntityState {
         unsafe { (*self.transactions.get()).clear() }
     }
 
+    /// Runs `f` on the state of element `index`, created on first use. The
+    /// closure must not invoke user code: nothing may borrow a slot across a
+    /// nested access. Only slots that hold state are serialized.
     pub(crate) fn update_transaction<R>(&self, index: u32, f: impl FnOnce(&mut TransactionState) -> R) -> R {
         // SAFETY: the closure runs synchronously and never invokes user code.
         let slots = unsafe { &mut *self.transactions.get() };
@@ -956,35 +1022,18 @@ impl EntityState {
         f(&mut slots[position].1)
     }
 
-    pub(crate) fn transaction_state(&self, index: u32) -> Option<TransactionState> {
-        // SAFETY: the cloned state does not borrow the transaction vector.
+    pub(crate) fn has_read_snapshot(&self, index: u32) -> bool {
+        // SAFETY: the list is only read here.
         let slots = unsafe { &*self.transactions.get() };
-        slots.binary_search_by_key(&index, |slot| slot.0).ok().map(|position| slots[position].1.clone())
+        slots
+            .binary_search_by_key(&index, |slot| slot.0)
+            .is_ok_and(|position| slots[position].1.has_read_snapshot)
     }
-
-    pub(crate) fn clear_write_pending(&self, index: u32) {
-        self.update_transaction(index, |state| {
-            state.write_pending = WideRegData::ZERO;
-            state.write_mask = WideRegData::ZERO;
-        });
-    }
-
-    /// Removes the state of element `index` once it holds nothing in flight.
-    pub(crate) fn prune_transaction(&self, index: u32, words: usize) {
-        // SAFETY: as `transaction_slot`.
-        let slots = unsafe { &mut *self.transactions.get() };
-        if let Ok(position) = slots.binary_search_by_key(&index, |slot| slot.0) {
-            if !slots[position].1.is_active(words) {
-                slots.remove(position);
-            }
-        }
-    }
-
 }
 
 /// In-flight multi-beat state, for snapshots. Nothing here runs on the MMIO path.
 impl EntityState {
-    /// Elements with in-flight state and their state, ascending.
+    /// Elements that hold in-flight state and their state, ascending.
     pub(crate) fn transactions(&self) -> impl Iterator<Item = (u32, &TransactionState)> {
         // SAFETY: the list is only read here.
         let slots = unsafe { &*self.transactions.get() };
@@ -1581,95 +1630,7 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
     pub fn has_on_read_complete(&self) -> bool {
         self.with_entity(|_, node| node.has_on_read_complete())
     }
-
-    // ---- on_read ----
-
-    /// Provides the value read: `Some` replaces it, `None` keeps it.
-    /// Receives the value read and the typed access info.
-    pub fn on_read<F>(&self, f: F) -> &Self
-    where
-        F: for<'i> Fn(&mut Ctx, T, Info<'i, RANK>) -> Option<T> + 'static,
-    {
-        self.read_callback::<F, Option<T>, _, _>(f, |f, ctx, value, info| f(ctx, value, info), |f, ctx, value, frame| {
-            frame.with_info(|info| f(ctx, value, &TypedRegAccessInfo::trusted(info)))
-        })
-        .unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Fallible [`on_read`](Self::on_read). A failure is logged and returns
-    /// [`REG_READ_CALLBACK_ERROR_MAGIC`] to the bus.
-    pub fn try_on_read<F>(&self, f: F) -> Result<&Self, Error>
-    where
-        F: for<'i> Fn(&mut Ctx, T, Info<'i, RANK>) -> Result<Option<T>, Error> + 'static,
-    {
-        self.read_callback::<F, Result<Option<T>, Error>, _, _>(f, |f, ctx, value, info| f(ctx, value, info), |f, ctx, value, frame| {
-            frame.with_info(|info| f(ctx, value, &TypedRegAccessInfo::trusted(info)))
-        })
-    }
-
-    /// [`on_read`](Self::on_read) with access info only.
-    pub fn on_read_info<F>(&self, f: F) -> &Self
-    where
-        F: for<'i> Fn(&mut Ctx, Info<'i, RANK>) -> Option<T> + 'static,
-    {
-        self.read_callback::<F, Option<T>, _, _>(f, |f, ctx, _, info| f(ctx, info), |f, ctx, _, frame| {
-            frame.with_info(|info| f(ctx, &TypedRegAccessInfo::trusted(info)))
-        })
-        .unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Fallible [`on_read_info`](Self::on_read_info).
-    pub fn try_on_read_info<F>(&self, f: F) -> Result<&Self, Error>
-    where
-        F: for<'i> Fn(&mut Ctx, Info<'i, RANK>) -> Result<Option<T>, Error> + 'static,
-    {
-        self.read_callback::<F, Result<Option<T>, Error>, _, _>(f, |f, ctx, _, info| f(ctx, info), |f, ctx, _, frame| {
-            frame.with_info(|info| f(ctx, &TypedRegAccessInfo::trusted(info)))
-        })
-    }
-
-    /// [`on_read`](Self::on_read) with the value read only. Access info is never assembled.
-    pub fn on_read_value<F>(&self, f: F) -> &Self
-    where
-        F: Fn(&mut Ctx, T) -> Option<T> + 'static,
-    {
-        self.read_callback::<F, Option<T>, _, _>(f, |f, ctx, value, _| f(ctx, value), |f, ctx, value, _| f(ctx, value))
-            .unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Fallible [`on_read_value`](Self::on_read_value).
-    pub fn try_on_read_value<F>(&self, f: F) -> Result<&Self, Error>
-    where
-        F: Fn(&mut Ctx, T) -> Result<Option<T>, Error> + 'static,
-    {
-        self.read_callback::<F, Result<Option<T>, Error>, _, _>(f, |f, ctx, value, _| f(ctx, value), |f, ctx, value, _| f(ctx, value))
-    }
-
-    /// [`on_read`](Self::on_read) with the bus address, target address, linear
-    /// element and the value before the read.
-    pub fn on_read_scalar<F>(&self, f: F) -> &Self
-    where
-        F: Fn(&mut Ctx, T, ScalarReadContext) -> Option<T> + 'static,
-    {
-        self.read_callback::<F, Option<T>, _, _>(
-            f,
-            |f, ctx, value, info| f(ctx, value, ScalarReadContext::from_info(info)),
-            |f, ctx, value, frame| f(ctx, value, frame.read_context()),
-        )
-        .unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Fallible [`on_read_scalar`](Self::on_read_scalar).
-    pub fn try_on_read_scalar<F>(&self, f: F) -> Result<&Self, Error>
-    where
-        F: Fn(&mut Ctx, T, ScalarReadContext) -> Result<Option<T>, Error> + 'static,
-    {
-        self.read_callback::<F, Result<Option<T>, Error>, _, _>(
-            f,
-            |f, ctx, value, info| f(ctx, value, ScalarReadContext::from_info(info)),
-            |f, ctx, value, frame| f(ctx, value, frame.read_context()),
-        )
-    }
+    // ---- callback storage ----
 
     fn read_callback<F, R, A, B>(&self, f: F, via_info: A, via_frame: B) -> Result<&Self, Error>
     where
@@ -1696,131 +1657,6 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
         }
         Ok(self)
     }
-
-    // ---- on_read_complete ----
-
-    /// Runs after the behavior and `on_read`. Receives the value returned to
-    /// the bus and the typed access info. It cannot change the value.
-    pub fn on_read_complete<F>(&self, f: F) -> &Self
-    where
-        F: for<'i> Fn(&mut Ctx, T, Info<'i, RANK>) + 'static,
-    {
-        self.event_callback::<F, (), _, _>(true, "on_read_complete", f, |f, ctx, value, info| f(ctx, value, info), |f, ctx, value, frame| {
-            frame.with_info(|info| f(ctx, value, &TypedRegAccessInfo::trusted(info)))
-        })
-        .unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Fallible [`on_read_complete`](Self::on_read_complete). A failure is logged.
-    pub fn try_on_read_complete<F>(&self, f: F) -> Result<&Self, Error>
-    where
-        F: for<'i> Fn(&mut Ctx, T, Info<'i, RANK>) -> Result<(), Error> + 'static,
-    {
-        self.event_callback::<F, Result<(), Error>, _, _>(true, "on_read_complete", f, |f, ctx, value, info| f(ctx, value, info), |f, ctx, value, frame| {
-            frame.with_info(|info| f(ctx, value, &TypedRegAccessInfo::trusted(info)))
-        })
-    }
-
-    /// [`on_read_complete`](Self::on_read_complete) with access info only.
-    pub fn on_read_complete_info<F>(&self, f: F) -> &Self
-    where
-        F: for<'i> Fn(&mut Ctx, Info<'i, RANK>) + 'static,
-    {
-        self.event_callback::<F, (), _, _>(true, "on_read_complete", f, |f, ctx, _, info| f(ctx, info), |f, ctx, _, frame| {
-            frame.with_info(|info| f(ctx, &TypedRegAccessInfo::trusted(info)))
-        })
-        .unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Fallible [`on_read_complete_info`](Self::on_read_complete_info).
-    pub fn try_on_read_complete_info<F>(&self, f: F) -> Result<&Self, Error>
-    where
-        F: for<'i> Fn(&mut Ctx, Info<'i, RANK>) -> Result<(), Error> + 'static,
-    {
-        self.event_callback::<F, Result<(), Error>, _, _>(true, "on_read_complete", f, |f, ctx, _, info| f(ctx, info), |f, ctx, _, frame| {
-            frame.with_info(|info| f(ctx, &TypedRegAccessInfo::trusted(info)))
-        })
-    }
-
-    /// [`on_read_complete`](Self::on_read_complete) with the returned value only.
-    pub fn on_read_complete_value<F>(&self, f: F) -> &Self
-    where
-        F: Fn(&mut Ctx, T) + 'static,
-    {
-        self.event_callback::<F, (), _, _>(true, "on_read_complete", f, |f, ctx, value, _| f(ctx, value), |f, ctx, value, _| f(ctx, value))
-            .unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Fallible [`on_read_complete_value`](Self::on_read_complete_value).
-    pub fn try_on_read_complete_value<F>(&self, f: F) -> Result<&Self, Error>
-    where
-        F: Fn(&mut Ctx, T) -> Result<(), Error> + 'static,
-    {
-        self.event_callback::<F, Result<(), Error>, _, _>(true, "on_read_complete", f, |f, ctx, value, _| f(ctx, value), |f, ctx, value, _| f(ctx, value))
-    }
-
-    // ---- on_write ----
-
-    /// Runs after the write was stored. Receives the value stored before the
-    /// write and the typed access info.
-    pub fn on_write<F>(&self, f: F) -> &Self
-    where
-        F: for<'i> Fn(&mut Ctx, T, Info<'i, RANK>) + 'static,
-    {
-        self.event_callback::<F, (), _, _>(false, "on_write", f, |f, ctx, value, info| f(ctx, value, info), |f, ctx, value, frame| {
-            frame.with_info(|info| f(ctx, value, &TypedRegAccessInfo::trusted(info)))
-        })
-        .unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Fallible [`on_write`](Self::on_write). A failure is logged.
-    pub fn try_on_write<F>(&self, f: F) -> Result<&Self, Error>
-    where
-        F: for<'i> Fn(&mut Ctx, T, Info<'i, RANK>) -> Result<(), Error> + 'static,
-    {
-        self.event_callback::<F, Result<(), Error>, _, _>(false, "on_write", f, |f, ctx, value, info| f(ctx, value, info), |f, ctx, value, frame| {
-            frame.with_info(|info| f(ctx, value, &TypedRegAccessInfo::trusted(info)))
-        })
-    }
-
-    /// [`on_write`](Self::on_write) with access info only.
-    pub fn on_write_info<F>(&self, f: F) -> &Self
-    where
-        F: for<'i> Fn(&mut Ctx, Info<'i, RANK>) + 'static,
-    {
-        self.event_callback::<F, (), _, _>(false, "on_write", f, |f, ctx, _, info| f(ctx, info), |f, ctx, _, frame| {
-            frame.with_info(|info| f(ctx, &TypedRegAccessInfo::trusted(info)))
-        })
-        .unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Fallible [`on_write_info`](Self::on_write_info).
-    pub fn try_on_write_info<F>(&self, f: F) -> Result<&Self, Error>
-    where
-        F: for<'i> Fn(&mut Ctx, Info<'i, RANK>) -> Result<(), Error> + 'static,
-    {
-        self.event_callback::<F, Result<(), Error>, _, _>(false, "on_write", f, |f, ctx, _, info| f(ctx, info), |f, ctx, _, frame| {
-            frame.with_info(|info| f(ctx, &TypedRegAccessInfo::trusted(info)))
-        })
-    }
-
-    /// [`on_write`](Self::on_write) with the value stored before the write only.
-    pub fn on_write_value<F>(&self, f: F) -> &Self
-    where
-        F: Fn(&mut Ctx, T) + 'static,
-    {
-        self.event_callback::<F, (), _, _>(false, "on_write", f, |f, ctx, value, _| f(ctx, value), |f, ctx, value, _| f(ctx, value))
-            .unwrap_or_else(|error| panic!("{error}"))
-    }
-
-    /// Fallible [`on_write_value`](Self::on_write_value).
-    pub fn try_on_write_value<F>(&self, f: F) -> Result<&Self, Error>
-    where
-        F: Fn(&mut Ctx, T) -> Result<(), Error> + 'static,
-    {
-        self.event_callback::<F, Result<(), Error>, _, _>(false, "on_write", f, |f, ctx, value, _| f(ctx, value), |f, ctx, value, _| f(ctx, value))
-    }
-
     fn event_callback<F, R, A, B>(
         &self,
         read_complete: bool,
@@ -1866,7 +1702,6 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
         }
         Ok(self)
     }
-
     // ---- custom behavior ----
 
     /// Replaces the behavior of a 64-bit or narrower register with user functions.
@@ -1922,4 +1757,138 @@ impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Callback registration
+// ---------------------------------------------------------------------------
+
+/// The registration of one callback shape and its fallible `try_` form, which
+/// takes the same closure returning `Result`. A failure is logged; `$failure`
+/// says what else it does.
+macro_rules! callback_methods {
+    (
+        $try_name:ident, $name:ident, $register:ident ($($lead:expr),*), $out:ty, [$($bound:tt)*],
+        $via_info:expr, $via_frame:expr, $doc:literal, $failure:literal
+    ) => {
+        #[doc = $doc]
+        pub fn $name<F>(&self, f: F) -> &Self
+        where
+            F: $($bound)* -> $out + 'static,
+        {
+            self.$register::<F, $out, _, _>($($lead,)* f, $via_info, $via_frame)
+                .unwrap_or_else(|error| panic!("{error}"))
+        }
+
+        #[doc = concat!("Fallible [`", stringify!($name), "`](Self::", stringify!($name), ")", $failure, ".")]
+        pub fn $try_name<F>(&self, f: F) -> Result<&Self, Error>
+        where
+            F: $($bound)* -> Result<$out, Error> + 'static,
+        {
+            self.$register::<F, Result<$out, Error>, _, _>($($lead,)* f, $via_info, $via_frame)
+        }
+    };
+}
+
+impl<T: RegisterValue, Ctx: 'static, const RANK: usize> RegView<T, Ctx, RANK> {
+    // ---- on_read ----
+
+    callback_methods!(
+        try_on_read, on_read, read_callback(), Option<T>, [for<'i> Fn(&mut Ctx, T, Info<'i, RANK>)],
+        |f, ctx, value, info| f(ctx, value, info),
+        |f, ctx, value, frame| frame.with_info(|info| f(ctx, value, &TypedRegAccessInfo::trusted(info))),
+        "Provides the value read: `Some` replaces it, `None` keeps it.\nReceives the value read and the typed access info.",
+        ". A failure is logged and returns [`REG_READ_CALLBACK_ERROR_MAGIC`] to the bus"
+    );
+    callback_methods!(
+        try_on_read_info, on_read_info, read_callback(), Option<T>, [for<'i> Fn(&mut Ctx, Info<'i, RANK>)],
+        |f, ctx, _, info| f(ctx, info),
+        |f, ctx, _, frame| frame.with_info(|info| f(ctx, &TypedRegAccessInfo::trusted(info))),
+        "[`on_read`](Self::on_read) with access info only.",
+        ""
+    );
+    callback_methods!(
+        try_on_read_value, on_read_value, read_callback(), Option<T>, [Fn(&mut Ctx, T)],
+        |f, ctx, value, _| f(ctx, value),
+        |f, ctx, value, _| f(ctx, value),
+        "[`on_read`](Self::on_read) with the value read only. Access info is never assembled.",
+        ""
+    );
+
+    /// [`on_read`](Self::on_read) with the bus address, target address, linear
+    /// element and the value before the read.
+    pub fn on_read_scalar<F>(&self, f: F) -> &Self
+    where
+        F: Fn(&mut Ctx, T, ScalarReadContext) -> Option<T> + 'static,
+    {
+        self.read_callback::<F, Option<T>, _, _>(
+            f,
+            |f, ctx, value, info| f(ctx, value, ScalarReadContext::from_info(info)),
+            |f, ctx, value, frame| f(ctx, value, frame.read_context()),
+        )
+        .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Fallible [`on_read_scalar`](Self::on_read_scalar).
+    pub fn try_on_read_scalar<F>(&self, f: F) -> Result<&Self, Error>
+    where
+        F: Fn(&mut Ctx, T, ScalarReadContext) -> Result<Option<T>, Error> + 'static,
+    {
+        self.read_callback::<F, Result<Option<T>, Error>, _, _>(
+            f,
+            |f, ctx, value, info| f(ctx, value, ScalarReadContext::from_info(info)),
+            |f, ctx, value, frame| f(ctx, value, frame.read_context()),
+        )
+    }
+
+
+
+
+    // ---- on_read_complete ----
+
+    callback_methods!(
+        try_on_read_complete, on_read_complete, event_callback(true, "on_read_complete"), (), [for<'i> Fn(&mut Ctx, T, Info<'i, RANK>)],
+        |f, ctx, value, info| f(ctx, value, info),
+        |f, ctx, value, frame| frame.with_info(|info| f(ctx, value, &TypedRegAccessInfo::trusted(info))),
+        "Runs after the behavior and `on_read`. Receives the value returned to the bus and the typed access info. It cannot change the value.",
+        ". A failure is logged"
+    );
+    callback_methods!(
+        try_on_read_complete_info, on_read_complete_info, event_callback(true, "on_read_complete"), (), [for<'i> Fn(&mut Ctx, Info<'i, RANK>)],
+        |f, ctx, _, info| f(ctx, info),
+        |f, ctx, _, frame| frame.with_info(|info| f(ctx, &TypedRegAccessInfo::trusted(info))),
+        "[`on_read_complete`](Self::on_read_complete) with access info only.",
+        ""
+    );
+    callback_methods!(
+        try_on_read_complete_value, on_read_complete_value, event_callback(true, "on_read_complete"), (), [Fn(&mut Ctx, T)],
+        |f, ctx, value, _| f(ctx, value),
+        |f, ctx, value, _| f(ctx, value),
+        "[`on_read_complete`](Self::on_read_complete) with the returned value only.",
+        ""
+    );
+
+    // ---- on_write ----
+
+    callback_methods!(
+        try_on_write, on_write, event_callback(false, "on_write"), (), [for<'i> Fn(&mut Ctx, T, Info<'i, RANK>)],
+        |f, ctx, value, info| f(ctx, value, info),
+        |f, ctx, value, frame| frame.with_info(|info| f(ctx, value, &TypedRegAccessInfo::trusted(info))),
+        "Runs after the write was stored. Receives the value stored before the write and the typed access info.",
+        ". A failure is logged"
+    );
+    callback_methods!(
+        try_on_write_info, on_write_info, event_callback(false, "on_write"), (), [for<'i> Fn(&mut Ctx, Info<'i, RANK>)],
+        |f, ctx, _, info| f(ctx, info),
+        |f, ctx, _, frame| frame.with_info(|info| f(ctx, &TypedRegAccessInfo::trusted(info))),
+        "[`on_write`](Self::on_write) with access info only.",
+        ""
+    );
+    callback_methods!(
+        try_on_write_value, on_write_value, event_callback(false, "on_write"), (), [Fn(&mut Ctx, T)],
+        |f, ctx, value, _| f(ctx, value),
+        |f, ctx, value, _| f(ctx, value),
+        "[`on_write`](Self::on_write) with the value stored before the write only.",
+        ""
+    );
 }
